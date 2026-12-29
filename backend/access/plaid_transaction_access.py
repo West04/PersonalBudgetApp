@@ -55,7 +55,7 @@ def fetch_transactions_page(
     """
     Calls Plaid /transactions/sync via raw HTTP requests.
     Translates response into immutable PlaidTransactionPage.
-    Translates HTTPError into PlaidTransactionHttpError preserving status code and raw text.
+    Translates HTTPError into PlaidTransactionHttpError preserving only the status code.
     Translates RequestException into PlaidTransactionNetworkError.
     """
     environment = getenv("PLAID_ENVIRONMENT", "Sandbox")
@@ -78,25 +78,40 @@ def fetch_transactions_page(
         resp = requests.post(
             f"{base_url}/transactions/sync",
             json=body,
-            headers=headers,
+            headers={k: v for k, v in headers.items() if v is not None},
             timeout=60,
+            allow_redirects=False,
         )
+        if resp.is_redirect is True:
+            raise PlaidTransactionHttpError(502, "Plaid request failed")
         resp.raise_for_status()
     except requests.exceptions.HTTPError as exc:
         raise PlaidTransactionHttpError(
-            status_code=exc.response.status_code,
-            detail=exc.response.text,
-        ) from exc
-    except requests.exceptions.RequestException as exc:
+            status_code=exc.response.status_code if exc.response is not None else 502,
+            detail="Plaid request failed",
+        ) from None
+    except requests.exceptions.RequestException:
         raise PlaidTransactionNetworkError(
-            detail=str(exc),
-        ) from exc
+            detail="Plaid request failed",
+        ) from None
 
-    data = resp.json()
-    return PlaidTransactionPage(
-        added=data["added"],
-        modified=data["modified"],
-        removed=data["removed"],
-        next_cursor=data["next_cursor"],
-        has_more=data["has_more"],
-    )
+    # Check the whole page before the manager commits individual events.
+    # A null provider identifier could otherwise match a manual row.
+    try:
+        data = resp.json()
+        for group in ("added", "modified", "removed"):
+            if not isinstance(data[group], list):
+                raise ValueError
+            keys = ("transaction_id",) if group == "removed" else ("transaction_id", "account_id")
+            for event in data[group]:
+                for key in keys:
+                    if not isinstance(event[key], str) or not event[key].strip():
+                        raise ValueError
+        more, next_cursor = data["has_more"], data["next_cursor"]
+        if not isinstance(more, bool) or not isinstance(next_cursor, str):
+            raise ValueError
+        if more and (not next_cursor.strip() or next_cursor == cursor):
+            raise ValueError
+        return PlaidTransactionPage(data["added"], data["modified"], data["removed"], next_cursor, more)
+    except (KeyError, TypeError, ValueError):
+        raise PlaidTransactionHttpError(502, "Plaid request failed") from None

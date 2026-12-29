@@ -97,13 +97,13 @@ def test_create_link_token_sdk_request_parameters_matrix(client):
 # 3. Plaid ApiException Handling
 # ---------------------------------------------------------------------------
 
-def test_create_link_token_plaid_api_exception_maps_to_500_with_str_error(client):
+def test_create_link_token_plaid_api_exception_maps_to_sanitized_500(client):
     """
     When client.link_token_create raises ApiException, the router catches Exception
-    and raises HTTPException(status_code=500, detail=str(e)).
+    and raises a sanitized HTTP 500.
     Verifies that:
     - HTTP status is 500 (NOT the ApiException's status e.g. 400).
-    - detail is exactly str(e).
+    - detail is sanitized.
     - Raw JSON is NOT parsed; error_code is NOT extracted into separate JSON fields.
     """
     exc = ApiException(status=400, reason="Bad Request")
@@ -115,9 +115,8 @@ def test_create_link_token_plaid_api_exception_maps_to_500_with_str_error(client
     assert response.status_code == 500
     data = response.json()
     assert "detail" in data
-    assert data["detail"] == str(exc)
-    assert "Status Code: 400" in data["detail"]
-    assert "INVALID_FIELD" in data["detail"]
+    assert data["detail"] == "Plaid request failed"
+    assert "INVALID_FIELD" not in data["detail"]
 
 
 @pytest.mark.parametrize(
@@ -141,7 +140,7 @@ def test_create_link_token_plaid_api_exception_various_statuses_all_map_to_500(c
         response = client.post("/plaid/create_link_token")
 
     assert response.status_code == 500
-    assert response.json()["detail"] == str(exc)
+    assert response.json()["detail"] == "Plaid request failed"
 
 
 # ---------------------------------------------------------------------------
@@ -151,25 +150,25 @@ def test_create_link_token_plaid_api_exception_various_statuses_all_map_to_500(c
 def test_create_link_token_generic_runtime_error_maps_to_500(client):
     """
     When client.link_token_create raises a non-Plaid exception (RuntimeError),
-    the router returns HTTP 500 with detail=str(e).
+    the router returns HTTP 500 with sanitized detail.
     """
     with patch("backend.access.plaid_access.client.link_token_create", side_effect=RuntimeError("SDK unexpected failure")):
         response = client.post("/plaid/create_link_token")
 
     assert response.status_code == 500
-    assert response.json() == {"detail": "SDK unexpected failure"}
+    assert response.json() == {"detail": "Plaid request failed"}
 
 
 def test_create_link_token_connection_error_maps_to_500(client):
     """
     When client.link_token_create raises a connection error,
-    the router returns HTTP 500 with detail=str(e).
+    the router returns HTTP 500 with sanitized detail.
     """
     with patch("backend.access.plaid_access.client.link_token_create", side_effect=ConnectionError("Failed to connect to Plaid API")):
         response = client.post("/plaid/create_link_token")
 
     assert response.status_code == 500
-    assert response.json() == {"detail": "Failed to connect to Plaid API"}
+    assert response.json() == {"detail": "Plaid request failed"}
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +186,7 @@ def test_create_link_token_missing_link_token_attribute_raises_attribute_error_5
         response = client.post("/plaid/create_link_token")
 
     assert response.status_code == 500
-    assert response.json() == {"detail": "'object' object has no attribute 'link_token'"}
+    assert response.json() == {"detail": "Plaid request failed"}
 
 
 def test_create_link_token_none_link_token_triggers_response_validation_error_500():

@@ -161,11 +161,11 @@ def test_sync_accounts_unhandled_decrypt_exception_500(client, db_session):
 # 5 & 6. External Plaid API Exception Handling
 # ---------------------------------------------------------------------------
 
-def test_sync_accounts_plaid_api_exception_propagates_status_and_body(client, db_session):
+def test_sync_accounts_plaid_api_exception_preserves_status_only(client, db_session):
     """
     Verify that a Plaid ApiException maps directly:
     HTTP status = exc.status
-    detail = exc.body (exact raw string from Plaid SDK)
+    detail is sanitized
     """
     item = create_plaid_item(db_session, plaid_item_id="item_api_err", access_token="test_token")
 
@@ -176,13 +176,13 @@ def test_sync_accounts_plaid_api_exception_propagates_status_and_body(client, db
         resp = client.post("/plaid/sync_accounts", json={"item_id": str(item.id)})
 
     assert resp.status_code == 402
-    assert resp.json() == {"detail": '{"error_code": "ITEM_LOGIN_REQUIRED", "error_message": "Login revoked by institution"}'}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
 
 def test_sync_accounts_generic_external_exception_500(client, db_session):
     """
     Verify that unexpected non-ApiException errors (e.g. network disconnect)
-    propagate as HTTP 500 with detail = str(e).
+    propagate as HTTP 500 with sanitized detail.
     """
     item = create_plaid_item(db_session, plaid_item_id="item_net_err", access_token="test_token")
 
@@ -190,7 +190,7 @@ def test_sync_accounts_generic_external_exception_500(client, db_session):
         resp = client.post("/plaid/sync_accounts", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "DNS resolution failed for sandbox.plaid.com"}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
 
 # ---------------------------------------------------------------------------
@@ -681,7 +681,7 @@ def test_sync_accounts_flush_failure_bubbles_to_500(client, db_session):
         resp = client.post("/plaid/sync_accounts", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "Flush DB Connection Severed"}
+    assert resp.json() == {"detail": "Plaid request failed"}
     # Verify account was not committed
     assert db_session.query(models.Account).filter_by(plaid_account_id="acc_flush_fail").first() is None
 
@@ -691,7 +691,7 @@ def test_sync_accounts_commit_failure_bubbles_to_500(client, db_session):
     Characterize commit failure:
     - sync_accounts_and_balances flushes before commit
     - db.commit() raises an exception
-    - Router catches Exception, prints traceback, and raises HTTP 500 with detail=str(e)
+    - Router catches Exception, and raises HTTP 500 with sanitized detail
     - Router does NOT call db.rollback() internally (relying on get_db finally teardown)
     - In an independent session, uncommitted flushed rows are not persisted
     """
@@ -705,7 +705,7 @@ def test_sync_accounts_commit_failure_bubbles_to_500(client, db_session):
         resp = client.post("/plaid/sync_accounts", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "Commit Constraint Conflict"}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
     # An independent database session confirms the transaction was never committed to PostgreSQL
     from backend.database import SessionLocal

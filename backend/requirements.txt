@@ -3,7 +3,7 @@ uvicorn
 sqlalchemy
 psycopg2-binary
 python-dotenv
-plaid-python
+plaid-python==39.2.0
 pydantic
 requests
 python-multipart

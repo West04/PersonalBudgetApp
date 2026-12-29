@@ -20,7 +20,7 @@ exchange public token via plaid_access
 
 **Architecture boundary:** Router retains HTTP extraction, 422 validation, and response serialization only. Manager owns SDK coordination, multi-step staging, and two-commit transaction sequencing.
 
-**Behavior constraint:** preserves token exchange, item creation/resolution, account sync, orphan item persistence on downstream failure, returned linked-account behavior, and existing error semantics. Slice 1b will address transaction atomicity.
+**Behavior constraint:** preserves token exchange, item creation/resolution, account sync, orphan item persistence on downstream failure, returned linked-account behavior, and HTTP statuses. External accessors sanitize upstream errors. The production host also redacts validation inputs and server errors.
 
 
 ## Plaid account sync
@@ -30,7 +30,7 @@ exchange public token via plaid_access
 ```text
 resolve Plaid item
 -> decode stored access token
--> fetch remote account snapshots
+-> fetch remote account snapshots and validate remote IDs in the SDK accessor
 -> stage/update local accounts
 -> flush/commit
 -> return sync result
@@ -45,7 +45,7 @@ resolve Plaid item
 -> decode token
 -> refresh/stage account snapshots
 -> load categorization lookup
--> page /transactions/sync
+-> page /transactions/sync with event ID and pagination checks in the HTTP accessor
 -> process added/modified/removed events:
      lookup existing transaction (single event read)
      determine amount_changed

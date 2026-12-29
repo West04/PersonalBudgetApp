@@ -152,15 +152,7 @@ def exchange_public_token(
         # Manager Commit #1: preserves legacy immediate persistence & orphan behavior
         db.commit()
 
-    try:
-        snapshots = plaid_access.fetch_accounts_for_token(access_token)
-    except plaid_access.PlaidAccessError as exc:
-        if exc.__cause__:
-            raise plaid_access.PlaidAccessError(
-                status_code=exc.status_code,
-                detail=str(exc.__cause__),
-            ) from exc
-        raise
+    snapshots = plaid_access.fetch_accounts_for_token(access_token)
     staged_accounts = _stage_accounts_for_snapshots(db, db_item.id, snapshots)
 
     # Manager Commit #2: persists staged accounts

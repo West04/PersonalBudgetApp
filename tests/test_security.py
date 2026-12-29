@@ -145,3 +145,12 @@ def test_strict_legacy_decoder_rejects_empty():
     empty_b64 = base64.b64encode(b"").decode("utf-8")
     with pytest.raises(ValueError, match="Cannot decode empty legacy token"):
         _decode_legacy_token(empty_b64)
+
+
+def test_reject_noncanonical_fernet_key_and_ciphertext(monkeypatch):
+    token = encrypt_token("only-test-data")
+    with pytest.raises(InvalidToken):
+        decrypt_token(token + "!")
+    monkeypatch.setenv("PLAID_TOKEN_ENCRYPTION_KEY", VALID_TEST_KEY_1 + "!")
+    with pytest.raises(ValueError):
+        decrypt_token(token)

@@ -125,8 +125,8 @@ def test_fetch_transactions_page_client_id_secret_headers(monkeypatch):
 
 
 def test_fetch_transactions_page_adaptation():
-    dummy_added = [{"transaction_id": "tx_1"}]
-    dummy_modified = [{"transaction_id": "tx_2"}]
+    dummy_added = [{"transaction_id": "tx_1", "account_id": "account"}]
+    dummy_modified = [{"transaction_id": "tx_2", "account_id": "account"}]
     dummy_removed = [{"transaction_id": "tx_3"}]
     mock_resp = _make_dummy_response(
         added=dummy_added,
@@ -158,10 +158,10 @@ def test_fetch_transactions_page_http_error_translation():
             fetch_transactions_page(access_token="bad_tok")
 
     assert err_info.value.status_code == 401
-    assert err_info.value.detail == '{"error_code": "INVALID_ACCESS_TOKEN"}'
+    assert err_info.value.detail == "Plaid request failed"
 
 
-def test_fetch_transactions_page_http_error_preserves_raw_response_text():
+def test_fetch_transactions_page_http_error_omits_raw_response_text():
     mock_http_resp = MagicMock()
     mock_http_resp.status_code = 502
     mock_http_resp.text = "Bad Gateway from upstream"
@@ -171,8 +171,8 @@ def test_fetch_transactions_page_http_error_preserves_raw_response_text():
         with pytest.raises(PlaidTransactionHttpError) as err_info:
             fetch_transactions_page(access_token="tok")
 
-    # Detail must be exact raw text without any prepended prefix
-    assert err_info.value.detail == "Bad Gateway from upstream"
+    # Never include provider response text
+    assert err_info.value.detail == "Plaid request failed"
     assert "Plaid Sync Error: " not in err_info.value.detail
 
 
@@ -183,17 +183,17 @@ def test_fetch_transactions_page_network_timeout_error_translation():
         with pytest.raises(PlaidTransactionNetworkError) as err_info:
             fetch_transactions_page(access_token="tok")
 
-    assert err_info.value.detail == "Read timeout after 60s"
+    assert err_info.value.detail == "Plaid request failed"
 
 
-def test_fetch_transactions_page_network_error_detail_is_str_exc():
+def test_fetch_transactions_page_network_error_detail_is_sanitized():
     exc = requests.exceptions.ConnectionError("Connection refused by host")
 
     with patch("backend.access.plaid_transaction_access.requests.post", side_effect=exc):
         with pytest.raises(PlaidTransactionNetworkError) as err_info:
             fetch_transactions_page(access_token="tok")
 
-    assert err_info.value.detail == "Connection refused by host"
+    assert err_info.value.detail == "Plaid request failed"
 
 
 def test_no_manager_dependencies():
@@ -202,3 +202,34 @@ def test_no_manager_dependencies():
     assert "managers" not in source
     assert "fastapi" not in source
     assert "sqlalchemy" not in source
+
+
+def test_private_request_rejects_redirects_and_never_echoes_headers():
+    redirect = requests.Response()
+    redirect.status_code = 307
+    redirect.headers["Location"] = "https://invalid.example/"
+    with patch.object(requests, "post", return_value=redirect) as post:
+        with pytest.raises(PlaidTransactionHttpError):
+            fetch_transactions_page("PRIVATE")
+        assert post.call_args.kwargs["allow_redirects"] is False
+
+    with patch.object(requests, "post", side_effect=requests.ConnectionError("PLAID-SECRET: PRIVATE")):
+        with pytest.raises(PlaidTransactionNetworkError) as err:
+            fetch_transactions_page("PRIVATE")
+        assert "PRIVATE" not in str(err.value)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"removed": [{"transaction_id": None}]},
+    {"modified": [{"transaction_id": "", "account_id": "abc"}]},
+    {"added": [{"transaction_id": "abc", "account_id": None}]},
+    {"has_more": "false"},
+    {"has_more": True, "next_cursor": "same"},
+])
+def test_malformed_page_cannot_match_manual_rows_or_repeat_forever(invalid):
+    page = _make_dummy_response(**invalid)
+    with patch.object(requests, "post", return_value=page):
+        with pytest.raises(PlaidTransactionHttpError) as err:
+            fetch_transactions_page("PRIVATE", cursor="same")
+    assert err.value.status_code == 502
+    assert "PRIVATE" not in str(err.value)

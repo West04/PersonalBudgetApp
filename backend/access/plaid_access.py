@@ -4,7 +4,7 @@ Encapsulates Plaid SDK client configuration, protocol models, and error translat
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from os import getenv
 from typing import Optional
@@ -27,8 +27,6 @@ PLAID_ENVIRONMENT = getenv("PLAID_ENVIRONMENT", "Sandbox")
 
 if PLAID_ENVIRONMENT == "Sandbox":
     host = plaid.Environment.Sandbox
-elif PLAID_ENVIRONMENT == "Development":
-    host = plaid.Environment.Development
 elif PLAID_ENVIRONMENT == "Production":
     host = plaid.Environment.Production
 else:
@@ -42,6 +40,8 @@ config = Configuration(
     },
 )
 
+# Avoid forwarding credential-bearing requests on redirects.
+config.retries = False
 api_client = ApiClient(config)
 client = plaid_api.PlaidApi(api_client)
 
@@ -60,7 +60,7 @@ class PlaidAccountSnapshot:
 
 @dataclass(frozen=True)
 class PlaidPublicTokenExchangeResult:
-    access_token: str
+    access_token: str = field(repr=False)
     item_id: str
 
 
@@ -88,14 +88,14 @@ def fetch_accounts_for_token(access_token: str) -> Sequence[PlaidAccountSnapshot
         response = client.accounts_get(request)
     except ApiException as exc:
         raise PlaidAccessError(
-            status_code=exc.status,
-            detail=exc.body,
-        ) from exc
-    except Exception as exc:
+            status_code=exc.status if isinstance(exc.status, int) and 400 <= exc.status <= 599 else 502,
+            detail="Plaid request failed",
+        ) from None
+    except Exception:
         raise PlaidAccessError(
             status_code=500,
-            detail=str(exc),
-        ) from exc
+            detail="Plaid request failed",
+        ) from None
 
     snapshots = []
     try:
@@ -135,6 +135,9 @@ def fetch_accounts_for_token(access_token: str) -> Sequence[PlaidAccountSnapshot
                 if isinstance(data, dict)
                 else getattr(data, "account_id")
             )
+            # A NULL identifier would match manual accounts in the lookup.
+            if not isinstance(account_id, str) or not account_id.strip():
+                raise ValueError("Missing Plaid account identifier")
             name = (
                 data.get("name")
                 if isinstance(data, dict)
@@ -168,11 +171,11 @@ def fetch_accounts_for_token(access_token: str) -> Sequence[PlaidAccountSnapshot
                     currency=currency,
                 )
             )
-    except Exception as exc:
+    except Exception:
         raise PlaidAccessError(
             status_code=500,
-            detail=str(exc),
-        ) from exc
+            detail="Plaid request failed",
+        ) from None
 
     return snapshots
  
@@ -199,11 +202,11 @@ def create_link_token() -> str:
         )
         response = client.link_token_create(request)
         return response.link_token
-    except Exception as exc:
+    except Exception:
         raise PlaidAccessError(
             status_code=500,
-            detail=str(exc),
-        ) from exc
+            detail="Plaid request failed",
+        ) from None
 
 
 def exchange_public_token(public_token: str) -> PlaidPublicTokenExchangeResult:
@@ -211,7 +214,7 @@ def exchange_public_token(public_token: str) -> PlaidPublicTokenExchangeResult:
     Calls Plaid /item/public_token/exchange using the provided public token.
     Translates raw SDK response into immutable PlaidPublicTokenExchangeResult.
     Normalizes any external failure into PlaidAccessError with status_code=500
-    and detail=str(exc) to preserve exact observable error formatting.
+    without including the upstream payload.
     """
     from plaid.model.item_public_token_exchange_request import ItemPublicTokenExchangeRequest
 
@@ -222,10 +225,10 @@ def exchange_public_token(public_token: str) -> PlaidPublicTokenExchangeResult:
             access_token=response.access_token,
             item_id=response.item_id,
         )
-    except Exception as exc:
+    except Exception:
         raise PlaidAccessError(
             status_code=500,
-            detail=str(exc),
-        ) from exc
+            detail="Plaid request failed",
+        ) from None
 
 

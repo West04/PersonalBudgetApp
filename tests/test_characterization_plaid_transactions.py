@@ -283,7 +283,7 @@ def test_sync_transactions_balance_refresh_precedes_tx_sync_and_ignores_count(cl
 def test_sync_transactions_balance_refresh_failure_propagates_and_aborts_tx_sync(client, db_session):
     """
     Verify that if balance refresh fails with ApiException, the exception propagates
-    with exact status and raw body, and /transactions/sync is never called.
+    with exact status and sanitized detail, and /transactions/sync is never called.
     """
     item, _ = _setup_item_and_account(db_session, plaid_item_id="item_bal_fail")
 
@@ -295,7 +295,7 @@ def test_sync_transactions_balance_refresh_failure_propagates_and_aborts_tx_sync
         resp = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
 
     assert resp.status_code == 402
-    assert resp.json() == {"detail": '{"error_code": "ITEM_LOGIN_REQUIRED", "error_message": "User credentials revoked"}'}
+    assert resp.json() == {"detail": "Plaid request failed"}
     mock_tx_post.assert_not_called()
 
 
@@ -399,11 +399,13 @@ def test_sync_transactions_existing_cursor_sent_in_request(client, db_session):
     assert called_json["count"] == 500
 
 
-def test_sync_transactions_raw_http_headers_and_timeout(client, db_session):
+def test_sync_transactions_raw_http_headers_and_timeout(client, db_session, monkeypatch):
     """
     Verify the raw HTTP transport contract:
     POST to /transactions/sync with Content-Type, client credentials, and timeout=60.
     """
+    monkeypatch.setenv("PLAID_CLIENT_ID", "test-client")
+    monkeypatch.setenv("PLAID_SECRET", "test-secret")
     item, _ = _setup_item_and_account(db_session, plaid_item_id="item_transport_test")
 
     mock_resp = _make_mock_accounts_response([])
@@ -422,8 +424,8 @@ def test_sync_transactions_raw_http_headers_and_timeout(client, db_session):
     assert "/transactions/sync" in call_args[0]
     assert call_kwargs["timeout"] == 60
     assert call_kwargs["headers"]["Content-Type"] == "application/json"
-    assert "PLAID-CLIENT-ID" in call_kwargs["headers"]
-    assert "PLAID-SECRET" in call_kwargs["headers"]
+    assert call_kwargs["headers"]["PLAID-CLIENT-ID"] == "test-client"
+    assert call_kwargs["headers"]["PLAID-SECRET"] == "test-secret"
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +657,7 @@ def test_sync_transactions_multipage_partial_commit_failure_preserves_initial_cu
 
     # Request fails with HTTP 502
     assert resp.status_code == 502
-    assert resp.json() == {"detail": 'Plaid Sync Error: {"error_code": "PLANNED_MAINTENANCE"}'}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
     # Verify through a fresh independent session
     independent_session = SessionLocal()
@@ -846,7 +848,7 @@ def test_sync_transactions_per_event_commit_failure_preserves_earlier_commits(cl
 
     # Fails with HTTP 500 because account nonexistent_account_xyz was not found
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "Account nonexistent_account_xyz not found in database."}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
     # Independent session check
     independent_session = SessionLocal()
@@ -1253,7 +1255,7 @@ def test_sync_transactions_modified_missing_account_id_raises_500(client, db_ses
         resp = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "Account completely_unknown_account_id not found in database."}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
 
 def test_sync_transactions_modified_missing_transaction_creates_new_row(client, db_session):
@@ -1457,11 +1459,11 @@ def test_sync_transactions_event_processing_order_added_then_modified_then_remov
 # 11. Error Mapping (Plaid HTTPError, Network, Missing Account)
 # ---------------------------------------------------------------------------
 
-def test_sync_transactions_plaid_http_error_prefixed_detail(client, db_session):
+def test_sync_transactions_plaid_http_error_sanitized_detail(client, db_session):
     """
     Verify that an HTTPError raised by requests.post:
     - Propagates with exact HTTP status code
-    - Detail contains the 'Plaid Sync Error: ' prefix followed by response text.
+    - Detail omits response text.
     """
     item, _ = _setup_item_and_account(db_session, plaid_item_id="item_http_err")
 
@@ -1475,14 +1477,14 @@ def test_sync_transactions_plaid_http_error_prefixed_detail(client, db_session):
         resp = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
 
     assert resp.status_code == 400
-    assert resp.json() == {"detail": 'Plaid Sync Error: {"error_code": "INVALID_ACCESS_TOKEN", "error_message": "Provided access token is invalid"}'}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
 
 def test_sync_transactions_generic_network_error_500(client, db_session):
     """
     Verify that an unexpected network/connection error from requests:
     - Propagates as HTTP 500
-    - Detail contains str(exception)
+    - Detail omits the underlying exception
     """
     item, _ = _setup_item_and_account(db_session, plaid_item_id="item_net_err")
 
@@ -1491,13 +1493,13 @@ def test_sync_transactions_generic_network_error_500(client, db_session):
         resp = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "DNS resolution failed"}
+    assert resp.json() == {"detail": "Plaid request failed"}
 
 
 def test_sync_transactions_missing_local_account_500(client, db_session):
     """
     Verify that an added transaction referencing an unknown remote account_id
-    raises an Exception caught as HTTP 500 with exact detail.
+    raises an Exception caught as HTTP 500 with sanitized detail.
     """
     item, _ = _setup_item_and_account(db_session, plaid_item_id="item_missing_acct")
 
@@ -1527,4 +1529,25 @@ def test_sync_transactions_missing_local_account_500(client, db_session):
         resp = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
 
     assert resp.status_code == 500
-    assert resp.json() == {"detail": "Account ghost_account_id not found in database."}
+    assert resp.json() == {"detail": "Plaid request failed"}
+
+
+def test_null_removed_id_cannot_delete_manual_transaction(client, db_session):
+    item, account = _setup_item_and_account(db_session, cursor="start")
+    manual = models.Transaction(account_id=account.id, amount=Decimal("1.00"),
+                                description="Manual", date=date(2026, 1, 1))
+    db_session.add(manual)
+    db_session.commit()
+    manual_id = manual.transaction_id
+    response = MagicMock()
+    response.json.return_value = {
+        "added": [], "modified": [], "removed": [{"transaction_id": None}],
+        "has_more": False, "next_cursor": "end",
+    }
+    with patch("backend.access.plaid_access.client.accounts_get", return_value=_make_mock_accounts_response([])), \
+         patch("backend.access.plaid_transaction_access.requests.post", return_value=response):
+        result = client.post("/plaid/sync_transactions", json={"item_id": str(item.id)})
+    db_session.expire_all()
+    assert db_session.get(models.Transaction, manual_id) is not None
+    assert item.transactions_cursor == "start"
+    assert result.status_code == 502

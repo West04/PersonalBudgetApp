@@ -196,7 +196,7 @@ def test_exchange_public_token_empty_string_reaches_sdk_500(client):
     assert response.status_code == 500
     data = response.json()
     assert "detail" in data
-    assert data["detail"] == str(exc)
+    assert data["detail"] == "Plaid request failed"
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ def test_exchange_public_token_empty_string_reaches_sdk_500(client):
 def test_exchange_public_token_exchange_failure_returns_500_no_db_changes(client, db_session):
     """
     When item_public_token_exchange raises ApiException:
-    - Returns HTTP 500 with detail == str(exc).
+    - Returns HTTP 500 with sanitized detail.
     - No PlaidItem or Account records are created in DB.
     """
     exc = ApiException(status=400, reason="Bad Request")
@@ -216,7 +216,7 @@ def test_exchange_public_token_exchange_failure_returns_500_no_db_changes(client
         response = client.post("/plaid/exchange_public_token", json={"public_token": "expired-token"})
 
     assert response.status_code == 500
-    assert response.json()["detail"] == str(exc)
+    assert response.json()["detail"] == "Plaid request failed"
     assert db_session.query(models.PlaidItem).count() == 0
     assert db_session.query(models.Account).count() == 0
 
@@ -231,7 +231,7 @@ def test_exchange_public_token_account_sync_failure_preserves_orphan_item(client
     accounts_get call fails:
     - Commit #1 already committed the PlaidItem to the database.
     - Commit #2 (accounts) never happens.
-    - Router catches the Exception and returns HTTP 500 with detail == str(exc).
+    - Router catches the Exception and returns HTTP 500 with sanitized detail.
     - The orphaned PlaidItem remains committed in PostgreSQL (observable invariant).
     """
     mock_exchange = _make_mock_exchange_response(
@@ -246,7 +246,7 @@ def test_exchange_public_token_account_sync_failure_preserves_orphan_item(client
         response = client.post("/plaid/exchange_public_token", json={"public_token": "valid-token-fails-at-sync"})
 
     assert response.status_code == 500
-    assert response.json()["detail"] == str(api_exc)
+    assert response.json()["detail"] == "Plaid request failed"
 
     # Invariant: PlaidItem WAS committed (Commit #1) despite downstream failure
     db_item = db_session.query(models.PlaidItem).filter_by(plaid_item_id="plaid_item_orphan_test").first()

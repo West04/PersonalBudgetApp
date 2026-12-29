@@ -22,7 +22,7 @@ PlaidAccountSyncManager (backend/managers/plaid_account_sync_manager.py)
 ### Key Architectural Boundaries:
 1. **No Engine:** Account synchronization contains no independently volatile financial formulas, heuristics, or scoring algorithms. Creating an engine for external-to-relational field mapping is explicitly rejected.
 2. **Dedicated Workflow Manager:** `PlaidAccountSyncManager` coordinates the multi-step sequence across credential decoding, external network I/O, relational account upserting, and transaction lifecycle.
-3. **No Monolithic Sync Manager:** Account Sync (`/plaid/sync_accounts`) and Transaction Sync (`/plaid/sync_transactions`) are fundamentally different operational pipelines (stateless balance refresh vs. stateful cursor pagination). They are deliberately separate vertical slices and must not be combined into a generic `PlaidSyncManager`. Plaid Transaction Sync remains **Planned / Not Yet Analyzed for Refactor**.
+3. **No Monolithic Sync Manager:** Account Sync (`/plaid/sync_accounts`) and Transaction Sync (`/plaid/sync_transactions`) are fundamentally different operational pipelines (stateless balance refresh vs. stateful cursor pagination). They are deliberately separate vertical slices and must not be combined into a generic `PlaidSyncManager`.
 4. **Isolated External ResourceAccess:** Plaid SDK classes, request/response models, and `ApiException` details are completely encapsulated in `backend/access/plaid_access.py`.
 5. **Decoupled Persistence Accessors:** `backend/access/account_access.py` does not import external Plaid snapshot types. The Manager mediates between external snapshots and persistence functions.
 6. **Explicit Transaction Lifecycle:** The Manager explicitly coordinates `db.flush()` and `db.commit()`.
@@ -73,7 +73,7 @@ File: [`backend/routers/plaid.py`](../../backend/routers/plaid.py)
   - `PlaidAccountSyncItemNotFoundError` $\rightarrow$ `HTTPException(404, detail="Plaid Item not found")`
   - `PlaidAccountSyncDecryptionError` $\rightarrow$ `HTTPException(500, detail="Error decrypting access token")`
   - `PlaidAccountSyncExternalApiError` $\rightarrow$ `HTTPException(status_code=exc.status_code, detail=exc.detail)`
-  - Unexpected errors $\rightarrow$ `HTTPException(500, detail=str(exc))`
+  - Unexpected errors $\rightarrow$ `HTTPException(500, detail="Plaid request failed")`
 - Serializing `PlaidAccountSyncResult` to the existing JSON response contract:
   ```json
   {
@@ -148,15 +148,7 @@ def get_plaid_item_by_plaid_item_id(
 
 ## 6. Transitional Legacy-Helper Rule
 
-Existing Plaid database helpers in [`backend/crud/plaid.py`](../../backend/crud/plaid.py) (e.g. `sync_accounts_and_balances`, `list_accounts_by_item`, `create_plaid_item`) are currently shared with:
-- Public token exchange (`POST /plaid/exchange_public_token`)
-- Transaction synchronization (`POST /plaid/sync_transactions`)
-
-Under VBD:
-- Slice 6 refactors only `POST /plaid/sync_accounts`.
-- The new `PlaidAccountSyncManager` uses the new focused Accessors (`plaid_item_access.py`, `account_access.py`, `plaid_access.py`).
-- Legacy helpers in `crud/plaid.py` will remain intact so unmigrated workflows continue to function without disruption.
-- Legacy helpers will be retired in subsequent vertical slices when their respective workflows are modernized.
+The legacy Plaid CRUD helpers have been retired. Public-token exchange and account sync use the account sync manager. Transaction sync has its own manager. Both coordinate the SDK and persistence accessors.
 
 ---
 
@@ -164,30 +156,7 @@ Under VBD:
 
 File: [`backend/security.py`](../../backend/security.py)
 
-### Invariants:
-- The existing Base64 placeholder implementation in `backend/security.py:decrypt_token` remains **unchanged**.
-- Slice 6 does **not**:
-  - introduce cryptography libraries (e.g. `cryptography.fernet`);
-  - migrate existing database tokens;
-  - rotate credentials;
-  - redesign `PlaidItem` storage.
-- Real token encryption is a planned security migration that will occur in a dedicated, isolated slice.
-
-### Malformed-Token Behavior (Characterized Invariant):
-`decrypt_token` catches decode exceptions internally and returns `""` (empty string).
-- In the characterized application:
-  ```text
-  malformed token in database
-          ↓
-  decrypt_token returns ""
-          ↓
-  Manager calls PlaidAccess with access_token=""
-          ↓
-  Plaid API returns ApiException (e.g. HTTP 400 INVALID_ACCESS_TOKEN)
-          ↓
-  Plaid HTTP status and body reach the client
-  ```
-- **Constraint:** The Manager must **not** add validation like `if not access_token: raise ...`. It must pass the decoded string directly to the external Accessor.
+The runtime accepts only authenticated `enc:v1:` Fernet tokens. Missing or incorrect keys, malformed ciphertext and legacy tokens stop sync before any network call. The startup migration alone can convert legacy Base64 rows. Provider bodies and exception text are private. The production host also sanitizes validation and server errors.
 
 ### Escaping Decrypt-Exception Behavior:
 If `decrypt_token` raises an unexpected exception outward:
@@ -246,9 +215,10 @@ def fetch_accounts_for_token(access_token: str) -> Sequence[PlaidAccountSnapshot
 
 ### Invariants:
 1. **SDK Encapsulation:** Owns `AccountsGetRequest`, `client.accounts_get`, Plaid configuration, and response parsing.
+   The accessor rejects missing, blank or non-string account IDs before staging. A null ID could otherwise match a manual account.
 2. **Exception Translation:**
-   - Plaid `ApiException`: Maps to `PlaidAccessError(status_code=e.status, detail=e.body)`. `e.body` is preserved as the raw string (nested JSON is not parsed).
-   - Other exceptions: Maps to `PlaidAccessError(status_code=500, detail=str(exc))`.
+   - Plaid SDK errors preserve valid HTTP error statuses and omit upstream details.
+   - Other exceptions: Maps to `PlaidAccessError(status_code=500, detail="Plaid request failed")`.
 3. **No Reverse Dependencies:** `plaid_access.py` does not import Manager exceptions or database models.
 4. **No Balance Sign Inversion:** Plaid balance amounts are preserved as-is. Positive checking balances remain positive; positive credit card balances remain positive liabilities.
 5. **No Currency Conversion:** `iso_currency_code` is passed through (defaulting to `"USD"` if missing). `unofficial_currency_code` is ignored.
@@ -412,7 +382,7 @@ def sync_plaid_accounts(
 - **Workflow Sequencing:** Use-case coordination across credentials, external API, persistence, and commit $\rightarrow$ [`backend/managers/plaid_account_sync_manager.py`](../../backend/managers/plaid_account_sync_manager.py).
 - **PlaidItem Relational Storage:** PostgreSQL schema and queries for `plaid_items` $\rightarrow$ [`backend/access/plaid_item_access.py`](../../backend/access/plaid_item_access.py).
 - **Account Relational Storage:** PostgreSQL schema, queries, and upsert for `accounts` $\rightarrow$ [`backend/access/account_access.py`](../../backend/access/account_access.py).
-- **Credential Storage Utility:** Base64 placeholder decryption $\rightarrow$ [`backend/security.py`](../../backend/security.py).
+- **Credential Storage Utility:** Authenticated Fernet decryption $\rightarrow$ [`backend/security.py`](../../backend/security.py).
 
 ### Speculative Volatility (Explicitly Rejected):
 - Generic bank provider interfaces (`IBankProvider`, `PlaidProviderInterface`).
@@ -457,10 +427,10 @@ Pre-refactoring safety baseline: **133 passed, 13 warnings in 3.15s** (100% gree
 Protected by [`tests/test_characterization_plaid_accounts.py`](../../tests/test_characterization_plaid_accounts.py) across 20 distinct scenarios covering:
 - Identifier validation errors (400) and `item_id` precedence;
 - PlaidItem missing errors (404);
-- Malformed token returning empty string to Plaid API;
+- Malformed token stopping sync before any Plaid API call;
 - Escaping decryption exception producing HTTP 500;
-- Plaid `ApiException` exact status code and raw body string propagation;
-- Generic external exception producing HTTP 500 with `str(exc)`;
+- Plaid status preservation with a sanitized error;
+- Generic external exception producing a sanitized HTTP 500;
 - Full new-account field persistence and fallbacks;
 - No balance sign inversion;
 - Existing-account updates and update fallback asymmetry;

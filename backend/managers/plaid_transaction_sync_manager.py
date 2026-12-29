@@ -170,7 +170,7 @@ def _process_upsert_event(
         return None
     except transaction_access.PlaidReconciliationConflictError as exc:
         db.commit()
-        logger.warning("Plaid sync reconciliation conflict on transaction %s: %s", tx_data["transaction_id"], exc)
+        logger.warning("Plaid sync reconciliation conflict")
         return str(exc)
 
 

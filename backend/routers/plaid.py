@@ -21,8 +21,8 @@ def create_link_token():
         return {"link_token": link_token}
     except plaid_access.PlaidAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Plaid request failed") from None
 
 
 @router.post("/exchange_public_token", response_model=List[schemas.AccountRead])
@@ -33,8 +33,8 @@ def exchange_public_token(payload: schemas.PlaidPublicTokenRequest, db: Session 
     """
     try:
         return plaid_account_sync_manager.exchange_public_token(db, payload.public_token)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Plaid request failed") from None
 
 
 @router.post("/sync_accounts", response_model=Dict[str, Any])
@@ -57,10 +57,8 @@ def sync_accounts(payload: schemas.PlaidSyncRequest, db: Session = Depends(get_d
         raise HTTPException(status_code=500, detail=str(e))
     except plaid_account_sync_manager.PlaidAccountSyncExternalApiError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Plaid request failed") from None
 
 
 @router.post("/sync_transactions", response_model=Dict[str, Any])
@@ -94,11 +92,9 @@ def sync_transactions(payload: schemas.PlaidSyncRequest, db: Session = Depends(g
     except plaid_transaction_sync_manager.PlaidTransactionSyncAccountRefreshError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
     except plaid_transaction_sync_manager.PlaidTransactionSyncHttpError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=f"Plaid Sync Error: {exc.detail}")
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
     except plaid_transaction_sync_manager.PlaidTransactionSyncNetworkError as exc:
         raise HTTPException(status_code=500, detail=exc.detail)
-    except Exception as exc:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Plaid request failed") from None
 

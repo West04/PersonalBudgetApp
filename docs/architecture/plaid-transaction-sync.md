@@ -135,9 +135,9 @@ File: [`backend/routers/plaid.py`](../../backend/routers/plaid.py)
   - `PlaidTransactionSyncItemNotFoundError` $\rightarrow$ `HTTPException(404, detail="Plaid Item not found")`
   - `PlaidTransactionSyncDecryptionError` $\rightarrow$ `HTTPException(500, detail="Error decrypting access token")`
   - `PlaidTransactionSyncAccountRefreshError` $\rightarrow$ `HTTPException(status_code=exc.status_code, detail=exc.detail)`
-  - `PlaidTransactionSyncHttpError` $\rightarrow$ `HTTPException(status_code=exc.status_code, detail=f"Plaid Sync Error: {exc.detail}")`
+  - `PlaidTransactionSyncHttpError` $\rightarrow$ `HTTPException(status_code=exc.status_code, detail=exc.detail)`
   - `PlaidTransactionSyncNetworkError` $\rightarrow$ `HTTPException(status_code=500, detail=exc.detail)`
-  - Unexpected errors $\rightarrow$ `HTTPException(500, detail=str(exc))`
+  - Unexpected errors $\rightarrow$ `HTTPException(500, detail="Plaid request failed")`
 - Serializing `PlaidTransactionSyncResult` to the existing JSON response contract:
   ```json
   {
@@ -190,25 +190,7 @@ class PlaidSyncRequest(BaseModel):
 
 File: [`backend/security.py`](../../backend/security.py)
 
-### Invariants:
-- The existing Base64 placeholder implementation in `backend/security.py:decrypt_token` remains **unchanged**.
-- Slice 7 does **not** introduce real cryptographic encryption; that remains a future security migration slice.
-
-### Malformed-Token Behavior (Characterized Invariant):
-`decrypt_token` catches decode exceptions internally and returns `""` (empty string).
-- In the characterized application:
-  ```text
-  malformed token in database
-          ↓
-  decrypt_token returns ""
-          ↓
-  Manager calls Plaid external API with access_token=""
-          ↓
-  Plaid API returns error (e.g. HTTP 400 INVALID_ACCESS_TOKEN)
-          ↓
-  Plaid HTTP status and body reach client as HTTP error
-  ```
-- **Constraint:** The Manager must **not** add validation like `if not access_token: raise ...`. It must pass the decoded string directly to the external Accessor.
+The runtime accepts only authenticated `enc:v1:` Fernet tokens. Missing or incorrect keys, malformed ciphertext and legacy tokens stop sync before any network call. The startup migration alone can convert legacy Base64 rows. Provider bodies and exception text are private. The production host also sanitizes validation and server errors.
 
 ### Escaping Decrypt-Exception Behavior:
 If `decrypt_token` raises an unexpected exception outward:
@@ -246,7 +228,7 @@ Before syncing transactions, the workflow refreshes balances for all accounts as
      HTTP status_code = exc.status_code
      detail = exc.detail
      ```
-   - **No Prefix:** No `"Plaid Sync Error: "` prefix applies to the account-refresh path. Characterized raw Plaid `/accounts/get` `ApiException` details (`e.status`, `e.body`) are preserved exactly.
+   - The accessor preserves valid error statuses and withholds the provider body.
 2. Manager calls `account_access.stage_or_update_plaid_account(...)` to stage each account update in PostgreSQL.
 3. Manager executes `db.flush()` to send SQL updates to PostgreSQL without committing.
 
@@ -322,11 +304,11 @@ def fetch_transactions_page(
     """Calls Plaid /transactions/sync via raw HTTP requests."""
 ```
 
-### Accessor Exception Mapping Rules:
-- `requests.exceptions.HTTPError` $\rightarrow$ `PlaidTransactionHttpError(status_code=e.response.status_code, detail=e.response.text)`
-  - Stores raw `e.response.text` as detail. Does **not** prepend `"Plaid Sync Error: "`.
-- Other request/network/timeout exceptions $\rightarrow$ `PlaidTransactionNetworkError(detail=str(exc))`
-- The Accessor must **not** import Manager exceptions.
+### Accessor exception mapping
+
+HTTP failures become `PlaidTransactionHttpError` with the upstream status. The accessor rejects redirects, maps network failures to `PlaidTransactionNetworkError`, and supplies a fixed message for either failure.
+
+Before returning a page, the accessor checks each transaction ID, the account IDs for additions and modifications, and the pagination fields. Invalid identifiers, malformed pages or a non-advancing next cursor with more pages return a sanitized 502 before any event on that page can match a manual row. Earlier event commits remain intact.
 
 ---
 
@@ -551,7 +533,7 @@ def sync_plaid_transactions(
 - **Account Relational Storage:** PostgreSQL schema, balance updates, and Plaid account lookup $\rightarrow$ [`backend/access/account_access.py`](../../backend/access/account_access.py).
 - **Plaid External Account Access:** Official Plaid SDK for accounts/get $\rightarrow$ [`backend/access/plaid_access.py`](../../backend/access/plaid_access.py).
 - **Transaction ResourceAccess:** PostgreSQL transaction persistence, lookup, and staged mutations $\rightarrow$ [`backend/access/transaction_access.py`](../../backend/access/transaction_access.py).
-- **Credential Storage Utility:** Base64 placeholder decryption $\rightarrow$ [`backend/security.py`](../../backend/security.py).
+- **Credential Storage Utility:** Authenticated Fernet decryption $\rightarrow$ [`backend/security.py`](../../backend/security.py).
 
 ### Speculative Volatility (Explicitly Rejected):
 - Transaction domain calculation engine (`PlaidTransactionEngine`, `TransactionSyncEngine`).
@@ -604,10 +586,10 @@ Transaction Sync -> PlaidAccountSyncManager (prohibited composition)
 ## 16. Characterization Safety Baseline
 
 Pre-refactoring safety baseline: **197 passed, 45 warnings in 5.00s** (100% green).
-Protected by [`tests/test_characterization_plaid_transactions.py`](../../tests/test_characterization_plaid_transactions.py) across 34 dedicated endpoint-level scenarios covering:
+Protected by [`tests/test_characterization_plaid_transactions.py`](../../tests/test_characterization_plaid_transactions.py) across endpoint-level scenarios covering:
 - Identifier validation errors (400) and `item_id` precedence over `plaid_item_id`;
 - PlaidItem missing errors (404);
-- Malformed token returning empty string to Plaid API;
+- Malformed token stopping sync before any Plaid API call;
 - Escaping decryption exception producing HTTP 500;
 - Account balance refresh staging and `db.flush()` execution;
 - Balance refresh rollback on initial transaction sync failure;
@@ -624,7 +606,8 @@ Protected by [`tests/test_characterization_plaid_transactions.py`](../../tests/t
 - Modified events: missing transaction falling back to insert;
 - Removed events: found transaction deleted with `db.commit()`;
 - Removed events: missing transaction no-op without `db.commit()`;
-- Error detail formatting: `f"Plaid Sync Error: {e.response.text}"` from HTTP errors vs generic network errors without prefix.
+- Null removal ID rejected without deleting manual transactions or advancing the cursor.
+- Sanitized provider and network errors.
 
 ---
 
@@ -636,5 +619,4 @@ Protected by [`tests/test_characterization_plaid_transactions.py`](../../tests/t
    - Transitioned event-level commit ownership cleanly into `PlaidTransactionSyncManager`.
 2. **Schema Annotation Fix (Resolved in Slice 8):**
    - Resolved class-scope `datetime: Optional[DateTime]` name collision in `backend/schemas.py:TransactionCreate` and `TransactionRead`.
-3. **Plaid Token Encryption Migration:**
-   - Replace Base64 placeholder in `backend/security.py` with real cryptographic encryption (e.g. Fernet) and migrate existing tokens.
+3. **Plaid token encryption migration (resolved)** uses authenticated Fernet encryption and validates existing tokens.

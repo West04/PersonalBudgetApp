@@ -162,7 +162,7 @@ def test_api_exception_maps_to_plaid_access_error():
 
     err = exc_info.value
     assert err.status_code == 401
-    assert err.detail == '{"error_code": "ITEM_LOGIN_REQUIRED", "error_message": "Credentials revoked"}'
+    assert err.detail == "Plaid request failed"
 
 
 def test_generic_external_exception_maps_to_500_plaid_access_error():
@@ -172,7 +172,7 @@ def test_generic_external_exception_maps_to_500_plaid_access_error():
 
     err = exc_info.value
     assert err.status_code == 500
-    assert err.detail == "Plaid socket timeout"
+    assert err.detail == "Plaid request failed"
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +267,7 @@ def test_create_link_token_none_returned_unchanged_for_presentation_validation()
 def test_create_link_token_api_exception_normalized_to_500_plaid_access_error():
     """
     Verifies Plaid ApiException is normalized to PlaidAccessError with status_code=500
-    and detail=str(exc).
+    and sanitized detail.
     """
     exc = ApiException(status=400, reason="Bad Request")
     exc.body = '{"error_code": "INVALID_FIELD"}'
@@ -278,14 +278,14 @@ def test_create_link_token_api_exception_normalized_to_500_plaid_access_error():
 
     err = exc_info.value
     assert err.status_code == 500
-    assert err.detail == str(exc)
-    assert "Status Code: 400" in err.detail
+    assert err.detail == "Plaid request failed"
+    assert exc.body not in err.detail
 
 
 def test_create_link_token_runtime_error_normalized_to_500_plaid_access_error():
     """
     Verifies generic non-Plaid exception is normalized to PlaidAccessError with status_code=500
-    and detail=str(exc).
+    and sanitized detail.
     """
     with patch("backend.access.plaid_access.client.link_token_create", side_effect=RuntimeError("Network failure")):
         with pytest.raises(PlaidAccessError) as exc_info:
@@ -293,13 +293,13 @@ def test_create_link_token_runtime_error_normalized_to_500_plaid_access_error():
 
     err = exc_info.value
     assert err.status_code == 500
-    assert err.detail == "Network failure"
+    assert err.detail == "Plaid request failed"
 
 
 def test_create_link_token_missing_link_token_attribute_raises_plaid_access_error():
     """
     Verifies that when response lacks link_token attribute, the resulting AttributeError
-    is normalized to PlaidAccessError with status_code=500 preserving the attribute error detail.
+    is normalized to PlaidAccessError with status_code=500 without the attribute error detail.
     """
     mock_resp = object()  # plain object without link_token attribute
 
@@ -309,5 +309,26 @@ def test_create_link_token_missing_link_token_attribute_raises_plaid_access_erro
 
     err = exc_info.value
     assert err.status_code == 500
-    assert "'object' object has no attribute 'link_token'" in err.detail
+    assert err.detail == "Plaid request failed"
 
+
+
+def test_provider_failures_and_exchange_repr_omit_tokens():
+    from backend.access import plaid_access
+    assert "PRIVATE" not in repr(plaid_access.PlaidPublicTokenExchangeResult("PRIVATE", "id"))
+    error = ApiException(status=400, reason="PRIVATE")
+    error.body = '{"access_token": "PRIVATE"}'
+    with patch.object(plaid_access.client, "accounts_get", side_effect=error):
+        with pytest.raises(PlaidAccessError) as caught:
+            fetch_accounts_for_token("PRIVATE")
+    assert "PRIVATE" not in str(caught.value)
+    assert "PRIVATE" not in caught.value.detail
+
+
+@pytest.mark.parametrize("identifier", [None, "", "   ", 123])
+def test_missing_remote_id_cannot_match_manual_accounts(identifier):
+    response = _make_mock_response([{"account_id": identifier, "name": "PRIVATE"}])
+    with patch("backend.access.plaid_access.client.accounts_get", return_value=response):
+        with pytest.raises(PlaidAccessError) as caught:
+            fetch_accounts_for_token("PRIVATE")
+    assert "PRIVATE" not in str(caught.value)
