@@ -13,16 +13,16 @@ host = os.getenv("POSTGRES_HOST")
 port = os.getenv("POSTGRES_PORT")
 database = os.getenv("POSTGRES_DATABASE")
 
-DATABASE_URL = URL.create(
+_url = URL.create(
     drivername="postgresql+psycopg2",
     username=user,
     password=password,
     host=host,
     port=int(port) if port else None,
     database=database,
-).render_as_string(hide_password=False)
-
-engine = create_engine(DATABASE_URL)
+)
+DATABASE_URL = _url.render_as_string(hide_password=True)
+engine = create_engine(_url, hide_parameters=True)
 
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 

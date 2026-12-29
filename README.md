@@ -70,7 +70,7 @@ PLAID_ENVIRONMENT=Sandbox
 
 ### 2. Launch Stack
 ```bash
-docker-compose up --build
+docker compose -f docker-compose.yml up --build
 ```
 
 ### 3. Access Services

@@ -29,6 +29,7 @@ jobs:
           POSTGRES_ADMIN_PASSWORD: dummy_admin_password_not_real
           POSTGRES_APP_USER: budget_app_ci
           POSTGRES_APP_PASSWORD: dummy_app_password_not_real
+          PUBLIC_ORIGIN: http://127.0.0.1:8000
           AUTH_MODE: tailscale_header
           TAILSCALE_ALLOWED_LOGINS: owner@example.ts.net
           HOST_PORT: "18080"
@@ -36,10 +37,26 @@ jobs:
           docker compose -f compose.yaml config --quiet
           POSTGRES_PASSWORD=dummy_dev_password_not_real docker compose -f compose.dev.yaml config --quiet
 
+      - name: Build and verify the read-only runtime
+        run: |
+          docker build -t budget-ci:local .
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -v /app/data/models budget-ci:local sh -ec '
+              test "$(id -u):$(id -g)" = "10001:10001"
+              test -w /app/data/models
+              test ! -w /app/backend
+              test -r /app/static/200.html
+              python -c "from backend.routers import plaid"'
+
       - name: Check shell scripts
         run: |
-          bash -n manage.sh scripts/backup.sh
+          bash -n manage.sh
+          bash -n scripts/backup.sh
           shellcheck scripts/backup.sh manage.sh
+          for file in .env.uat .env.production budget_app.pgdump ml_models.tar.gz; do
+            git check-ignore -q --no-index "$file"
+          done
+          if git check-ignore -q --no-index .env.example; then exit 1; fi
 
       - name: Type-check deployment host and access modules
         run: |
@@ -48,6 +65,11 @@ jobs:
       - name: Run architecture, deployment, unit, and frontend tests
         run: |
           pytest --noconftest \
+            tests/test_backup.py \
+            tests/test_access_ml_model.py \
+            tests/test_manager_ml_categorization.py \
+            tests/test_access_plaid.py \
+            tests/test_access_plaid_transaction.py \
             tests/test_architecture.py \
             tests/test_deployment_host.py \
             tests/test_security.py \
@@ -94,7 +116,11 @@ jobs:
           POSTGRES_ADMIN_PASSWORD: ci_admin_password_only
           POSTGRES_APP_USER: budget_app_user_ci
           POSTGRES_APP_PASSWORD: ci_app_password_only
-        run: python -m backend.hosts.migrate
+          DEPLOYMENT_TEST_DB: budget_app_ci
+        run: |
+          python -m backend.hosts.migrate
+          python -m backend.hosts.migrate
+          pytest --noconftest -q tests/test_deployment_postgres.py
 
       - name: Verify production host with Tailscale header auth and healthcheck CLI
         env:
@@ -104,6 +130,7 @@ jobs:
           POSTGRES_USER: budget_app_user_ci
           POSTGRES_PASSWORD: ci_app_password_only
           APP_PORT: "8000"
+          PUBLIC_ORIGIN: http://127.0.0.1:8000
           AUTH_MODE: tailscale_header
           TAILSCALE_ALLOWED_LOGINS: owner@example.ts.net
           MODEL_DIR: /tmp/budget-ci-models
@@ -144,5 +171,4 @@ jobs:
             if curl -fsS http://127.0.0.1:12344/category-groups >/dev/null; then break; fi
             sleep 1
           done
-          # Note: tests/test_decimal.py currently prints responses without assertions.
           python tests/test_decimal.py

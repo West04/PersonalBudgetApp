@@ -1,6 +1,6 @@
 # Local development PostgreSQL 18 service bound strictly to loopback.
 # Keeps the database port out of compose.yaml (production/Coolify).
-# Existing docker-compose.yml and ./manage.sh remain unchanged.
+# Use manage.sh for the original full local stack.
 
 services:
   db:

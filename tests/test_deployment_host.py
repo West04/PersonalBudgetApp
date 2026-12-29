@@ -41,6 +41,7 @@ def _valid_app_env(**overrides: str) -> dict[str, str]:
         "POSTGRES_PASSWORD": "app_password_123",
         "APP_PORT": "8000",
         "AUTH_MODE": "none",
+        "PUBLIC_ORIGIN": "http://testserver",
         "PLAID_ENVIRONMENT": "Sandbox",
     }
     env.update(overrides)
@@ -416,6 +417,8 @@ def test_healthcheck_success_and_failure_paths(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     deployment_access, healthcheck, _ = _load_deployment_modules()
+    monkeypatch.setattr(deployment_access, "verify_app_role_least_privilege",
+                        lambda *_a, **_kw: deployment_access.RoleVerificationResult(ok=True, issues=()))
     fake_engine = MagicMock()
     monkeypatch.setattr(deployment_access, "create_db_engine", lambda **_: fake_engine)
     monkeypatch.setattr(deployment_access, "probe_loopback_http", lambda _url: (True, "ok"))
@@ -440,7 +443,7 @@ def test_healthcheck_success_and_failure_paths(
     monkeypatch.setattr(
         deployment_access,
         "probe_loopback_status",
-        lambda _url, expected_status: (False, "expected HTTP 403, got 200"),
+        lambda _url, expected_status, host: (False, "expected HTTP 403, got 200"),
     )
     assert healthcheck.run_healthcheck(_valid_app_env(AUTH_MODE="tailscale_header")) == 1
     assert "auth guard probe" in capsys.readouterr().err
@@ -448,6 +451,291 @@ def test_healthcheck_success_and_failure_paths(
     monkeypatch.setattr(
         deployment_access,
         "probe_loopback_status",
-        lambda _url, expected_status: (expected_status == 403, "ok"),
+        lambda _url, expected_status, host: (expected_status == 403, "ok"),
     )
     assert healthcheck.run_healthcheck(_valid_app_env(AUTH_MODE="tailscale_header")) == 0
+
+
+@pytest.mark.parametrize("mode", [None, "", " ", "NONE", "other"])
+def test_auth_mode_must_be_explicit(mode):
+    env = _valid_app_env()
+    if mode is None:
+        del env["AUTH_MODE"]
+    else:
+        env["AUTH_MODE"] = mode
+    for model in (AppSettings, HealthcheckSettings):
+        with pytest.raises(ValueError):
+            model.from_env(env)
+
+
+@pytest.mark.parametrize("entry", [
+    "*", "*@example.org", "owner", "@example.org", "a@@example.org", ".a@example.org",
+    "a..b@example.org", "a@localhost", "a@-bad.org", "a@bad-.org", "a@bad..org",
+    "a@example.org\n", "a@example.org,\r\nb@example.org", "a@example.org,,b@example.org",
+    "a@example.org, ", " , ", "a@bad_org.com",
+])
+def test_bad_login_entries_fail_closed(entry):
+    with pytest.raises(ValidationError):
+        AppSettings.from_env(_valid_app_env(AUTH_MODE="tailscale_header", TAILSCALE_ALLOWED_LOGINS=entry))
+
+
+@pytest.mark.parametrize("origin", [
+    "", "https://user:secret@example.org", "https://x:", "https://x:0", "https://x:65536",
+    "https://x:no", "https://x#","https://x?", "https://x\nevil", "https://bad-.com",
+    "https://bad host", "https://a..b", "https://" + "a"*64 + ".com",
+])
+def test_origin_is_an_exact_authority(origin):
+    with pytest.raises(ValueError):
+        AppSettings.from_env(_valid_app_env(PUBLIC_ORIGIN=origin))
+
+
+def test_config_error_redaction():
+    marker = "FAKE_PRIVATE_MARKER"
+    for model, env in [
+        (AppSettings, _valid_app_env(PLAID_CLIENT_ID=marker)),
+        (AppSettings, _valid_app_env(PLAID_TOKEN_ENCRYPTION_KEY=marker)),
+        (AppSettings, _valid_app_env(ENABLE_API_DOCS=marker)),
+        (MigrateSettings, _valid_migrate_env(POSTGRES_ADMIN_PASSWORD=marker, POSTGRES_APP_USER="budget_admin")),
+        (HealthcheckSettings, _valid_app_env(POSTGRES_PORT=marker)),
+    ]:
+        with pytest.raises(ValueError) as caught:
+            model.from_env(env)
+        assert marker not in str(caught.value)
+        if isinstance(caught.value, ValidationError):
+            assert marker not in caught.value.json()
+            assert marker not in repr(caught.value.errors())
+
+
+def test_reject_privileged_runtime_and_reused_password():
+    with pytest.raises(ValueError):
+        AppSettings.from_env(_valid_app_env(POSTGRES_ADMIN_USER="admin"))
+    with pytest.raises(ValueError):
+        MigrateSettings.from_env(_valid_migrate_env(POSTGRES_APP_PASSWORD="admin_password_123"))
+
+
+def test_auth_guard_checks_raw_paths_and_ambiguous_values(tmp_path):
+    env = _valid_app_env(AUTH_MODE="tailscale_header", TAILSCALE_ALLOWED_LOGINS="owner@host.test")
+    client = TestClient(create_app(AppSettings.from_env(env), static_dir=tmp_path))
+    assert client.head("/api/health").status_code == 200
+    for path in ("/api/health/", "/api/health-foo", "/api%2fhealth", "/api/%68ealth",
+                 "//api/health", "/api/health%3fignored", "/api/health%23x"):
+        assert client.get("http://testserver" + path).status_code == 403, path
+    for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"):
+        assert client.request(method, "/api/health").status_code == 403
+    for value in (b"", b"  ", b"owner@host.test, owner@host.test", b"\xff", b"owner@host.test\n"):
+        assert client.get("/", headers=[(b"tailscale-user-login", value)]).status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["none", "tailscale_header"])
+def test_enforce_host_and_origin_on_real_routes(mode):
+    origin = "https://box.example.ts.net:8443"
+    settings = AppSettings.from_env(_valid_app_env(
+        AUTH_MODE=mode, TAILSCALE_ALLOWED_LOGINS="a@b.test" if mode != "none" else "",
+        PUBLIC_ORIGIN=origin,
+    ))
+
+    def register(app):
+        @app.api_route("/api/write", methods=["POST", "PUT", "PATCH", "DELETE"])
+        def write():
+            return {"ok": True}
+
+    client = TestClient(create_app(settings, router_registrar=register), base_url=origin,
+                        headers={"Tailscale-User-Login": "a@b.test"})
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        for headers in ([], [("Origin", "null")], [("Origin", "https://box.example.ts.net")],
+                        [("Origin", "https://other.example.ts.net:8443")],
+                        [("Origin", origin), ("Origin", origin)],
+                        [("Origin", origin), ("Host", "box.example.ts.net")],
+                        [("Origin", origin), ("Host", "box.example.ts.net:8443"), ("Host", "bad")]):
+            assert client.request(method, "/api/write", headers=headers).status_code == 403
+        assert client.request(method, "/api/write", headers={"Origin": origin}).status_code == 200
+
+
+def test_spa_api_namespace_and_error_boundary(tmp_path, capsys, caplog):
+    from fastapi import HTTPException
+    static = tmp_path / "site"
+    static.mkdir()
+    (static / "index.html").write_text("SPA")
+    (tmp_path / "private").write_text("PRIVATE")
+    (static / "escape").symlink_to(tmp_path / "private")
+    (static / "cycle").symlink_to(static / "cycle")
+
+    def register(app):
+        @app.get("/api/boom")
+        def boom():
+            raise RuntimeError("SELECT PRIVATE")
+
+        @app.get("/api/handled")
+        def handled():
+            raise HTTPException(500, "PRIVATE")
+
+        @app.get("/api/validate")
+        def validate(number: int):
+            return number
+
+    client = TestClient(create_app(AppSettings.from_env(_valid_app_env()),
+                                    static_dir=static, router_registrar=register))
+    for path in ("/%2e%2e/private", "/a/%2e%2e/index.html", "/%5cprivate", "/escape",
+                 "/cycle", "/%00", "/" + "a"*300):
+        assert client.get(path).status_code == 404, path
+    for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "PROPFIND"):
+        for path in ("/api", "/api/", "/api/unknown", "/api%2Funknown"):
+            res = client.request(method, path)
+            assert res.status_code == 404, (path, method)
+            assert res.headers["content-type"].startswith("application/json")
+    for path, code in (("/", 200), ("/api/missing", 404), ("/api/boom", 500),
+                       ("/api/handled", 500), ("/api/validate?number=PRIVATE", 422), ("/page", 405)):
+        res = client.request("POST" if code == 405 else "GET", path,
+                             headers={"Cookie": "x=PRIVATE", "Authorization": "Bearer PRIVATE"})
+        assert res.status_code == code
+        assert res.headers["x-frame-options"] == "DENY"
+        assert res.headers["x-content-type-options"] == "nosniff"
+        assert res.headers["referrer-policy"] == "same-origin"
+        assert "PRIVATE" not in res.text
+    assert "PRIVATE" not in capsys.readouterr().err + caplog.text
+
+
+def test_production_plaid_errors_are_private(monkeypatch, capsys, caplog):
+    from backend.managers import plaid_account_sync_manager
+    from backend.access import plaid_access
+    client = TestClient(create_app(AppSettings.from_env(_valid_app_env())))
+    marker = "PRIVATE_AUTH_MARKER"
+    monkeypatch.setattr(plaid_account_sync_manager, "sync_plaid_accounts",
+                        MagicMock(side_effect=RuntimeError(marker)))
+    monkeypatch.setattr(plaid_access, "create_link_token",
+                        MagicMock(side_effect=plaid_access.PlaidAccessError(400, marker)))
+    for path, body, status in (("sync_accounts", {}, 500), ("create_link_token", {}, 400),
+                               ("exchange_public_token", {"public_token": [marker]}, 422)):
+        res = client.post("/api/plaid/" + path, json=body, headers={"Origin": "http://testserver"})
+        assert res.status_code == status
+        assert marker not in res.text
+    assert marker not in capsys.readouterr().err + caplog.text
+
+
+@pytest.mark.parametrize("cli", ["migrate", "healthcheck"])
+def test_cli_invalid_env_does_not_fail_at_import(cli):
+    import subprocess
+    import sys
+    result = subprocess.run(
+        [sys.executable, "-m", "backend.hosts." + cli],
+        env={"PYTHON_DOTENV_DISABLED": "1", "POSTGRES_PORT": "PRIVATE_PORT",
+             "PLAID_ENVIRONMENT": "invalid"},
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 1
+    assert "configuration" in result.stderr.lower()
+    assert "PRIVATE_PORT" not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_migration_and_seed_failures_stop_provisioning(monkeypatch, capsys):
+    access, _, migrate = _load_deployment_modules()
+    engine = MagicMock()
+    monkeypatch.setattr(access, "create_db_engine", lambda **kw: engine)
+    grant = MagicMock()
+    monkeypatch.setattr(access, "ensure_app_role_and_grants", grant)
+    stages = ["migrate_review_state", "migrate_reconciliation_state", "migrate_merchant_state",
+              "migrate_categorization_rules", "migrate_ml_state", "migrate_recurring_state",
+              "migrate_split_state", "migrate_budget_category_integrity",
+              "migrate_transaction_description_integrity", "migrate_plaid_token_encryption", "init_db"]
+    for step in ["create_all", *stages]:
+        calls = []
+
+        def stage(name):
+            def run(*args, **kwargs):
+                calls.append(name)
+                if name == step:
+                    raise RuntimeError("SQL PRIVATE")
+                return False
+            return run
+
+        monkeypatch.setattr(access.models.Base.metadata, "create_all", stage("create_all"))
+        for name in stages:
+            monkeypatch.setattr(access, name, stage(name))
+        assert migrate.run_migrate(_valid_migrate_env()) == 1
+        assert calls[-1] == step
+        assert "PRIVATE" not in capsys.readouterr().err
+        grant.assert_not_called()
+
+
+def test_plaid_settings_reject_unusable_keys_and_sdk_environment():
+    for overrides in ({"PLAID_TOKEN_ENCRYPTION_KEY": Fernet.generate_key().decode() + "!"},
+                      {"PLAID_CLIENT_ID": "test", "PLAID_SECRET": "secret"},
+                      {"PLAID_ENVIRONMENT": "Development"}):
+        with pytest.raises(ValidationError):
+            AppSettings.from_env(_valid_app_env(**overrides))
+
+
+@pytest.mark.parametrize("status", [200, 302, 401, 403, 500])
+def test_protected_probe_uses_public_host_with_no_proxy_or_redirect(monkeypatch, status):
+    access, _, _ = _load_deployment_modules()
+    requests_seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests_seen.append((self.path, self.headers["Host"], self.headers.get("Tailscale-User-Login")))
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/other")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    server, port = _start_test_server(Handler)
+    try:
+        ok, _ = access.probe_loopback_status(f"http://127.0.0.1:{port}/api/accounts/",
+                                              expected_status=403, host="uat.test:8443")
+        assert ok is (status == 403)
+        assert requests_seen == [("/api/accounts/", "uat.test:8443", None)]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_healthcheck_rejects_admin_after_successful_http(monkeypatch, capsys):
+    access, healthcheck, _ = _load_deployment_modules()
+    engine = MagicMock()
+    monkeypatch.setattr(access, "probe_loopback_http", lambda url: (True, "ok"))
+    monkeypatch.setattr(access, "create_db_engine", lambda **kw: engine)
+    monkeypatch.setattr(access, "verify_app_role_least_privilege",
+                        lambda *a, **kw: access.RoleVerificationResult(False, ("PRIVATE",)))
+    monkeypatch.setattr(access, "check_database_readiness",
+                        lambda e: access.DatabaseReadiness(True, "test", (), ()))
+    assert healthcheck.run_healthcheck(_valid_app_env()) == 1
+    assert "PRIVATE" not in capsys.readouterr().err
+    engine.dispose.assert_called_once()
+
+
+def test_production_startup_does_not_log_configuration_or_traceback():
+    import subprocess
+    import sys
+    result = subprocess.run(
+        [sys.executable, "-c", "from backend.hosts.production import create_app; create_app()"],
+        env=_valid_app_env(PLAID_CLIENT_ID="PRIVATE"), capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "PRIVATE" not in result.stderr
+
+
+def test_invalid_runtime_directories_are_rejected(tmp_path):
+    for path in ("/", "../models", "/inside/../models", "/tmp/\x00models"):
+        with pytest.raises(ValidationError):
+            AppSettings.from_env(_valid_app_env(MODEL_DIR=path))
+    settings = AppSettings.from_env(_valid_app_env(MODEL_DIR=str(tmp_path / "models")))
+    with pytest.raises(ValueError):
+        create_app(settings, static_dir=tmp_path)
+
+
+def test_direct_settings_validation_redacts_model_and_field_inputs():
+    values = {name.lower(): value for name, value in _valid_app_env(
+        AUTH_MODE="tailscale_header", POSTGRES_PASSWORD="PRIVATE",
+    ).items()}
+    for extra in ({}, {"plaid_token_encryption_key": "PRIVATE"}):
+        with pytest.raises(ValidationError) as caught:
+            AppSettings.model_validate({**values, **extra})
+        assert "PRIVATE" not in caught.value.json()
+        assert "PRIVATE" not in repr(caught.value.errors())

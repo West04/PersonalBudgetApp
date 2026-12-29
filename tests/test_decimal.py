@@ -1,33 +1,37 @@
+"""Verify the budget amount contract in pytest and the live-server CI script."""
+
+from decimal import Decimal
+
 import requests
-import uuid
-from datetime import date
 
-BASE_URL = "http://127.0.0.1:12344"
 
-def test_decimal_precision():
-    # 1. Get a category ID
-    r = requests.get(f"{BASE_URL}/category-groups")
-    groups = r.json()
-    cat_id = groups[0]['categories'][0]['category_id']
-    
-    # 2. Try to POST budget with more than 2 decimal places
+def test_decimal_precision(client):
+    groups = client.get("/category-groups")
+    assert groups.status_code == 200
+    category = next(c for g in groups.json() for c in g["categories"])
     payload = {
         "budget_month": "2026-02-01",
         "planned_amount": 100.555,
-        "category_id": cat_id
+        "category_id": category["category_id"],
     }
-    print(f"Testing POST /budget with 3 decimals: {payload}")
-    r = requests.post(f"{BASE_URL}/budget", json=payload)
-    print(f"Status: {r.status_code}")
-    print(f"Body: {r.text}")
+    rejected = client.post("/budget/", json=payload)
+    assert rejected.status_code == 422
+    assert any(e["loc"][-1] == "planned_amount" for e in rejected.json()["detail"])
 
-    # 3. Try to POST budget with 2 decimal places
     payload["planned_amount"] = 100.55
-    payload["budget_month"] = "2026-03-01"
-    print(f"Testing POST /budget with 2 decimals: {payload}")
-    r = requests.post(f"{BASE_URL}/budget", json=payload)
-    print(f"Status: {r.status_code}")
-    print(f"Body: {r.text}")
+    accepted = client.post("/budget/", json=payload)
+    assert accepted.status_code == 201
+    assert Decimal(str(accepted.json()["planned_amount"])) == Decimal("100.55")
+
 
 if __name__ == "__main__":
-    test_decimal_precision()
+    class LiveClient:
+        @staticmethod
+        def get(path):
+            return requests.get("http://127.0.0.1:12344" + path, timeout=10)
+
+        @staticmethod
+        def post(path, *, json):
+            return requests.post("http://127.0.0.1:12344" + path, json=json, timeout=10)
+
+    test_decimal_precision(LiveClient())

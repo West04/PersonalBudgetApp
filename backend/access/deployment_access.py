@@ -12,14 +12,18 @@ network probing strictly inside backend/access/.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from psycopg2 import sql
-from sqlalchemy import Engine, create_engine, text
+from psycopg2.extensions import encrypt_password
+from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker
 
@@ -54,17 +58,9 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "transaction_splits",
 )
 
-EXPECTED_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("transactions", "is_reviewed"),
-    ("transactions", "is_cleared"),
-    ("transactions", "is_reconciled"),
-    ("transactions", "merchant"),
-    ("transactions", "is_merchant_overridden"),
-    ("transactions", "category_source"),
-    ("transactions", "plaid_reconciliation_conflict_amount"),
-    ("transactions", "plaid_reconciliation_conflict_at"),
-    ("accounts", "last_reconciled_date"),
-    ("accounts", "last_reconciled_balance"),
+EXPECTED_COLUMNS = tuple(
+    (table.name, column.name)
+    for table in models.Base.metadata.tables.values() for column in table.columns
 )
 
 _TABLE_PRIVILEGES: tuple[str, ...] = ("SELECT", "INSERT", "UPDATE", "DELETE")
@@ -107,7 +103,18 @@ def create_db_engine(
         port=port,
         database=database,
     )
-    return create_engine(url, pool_pre_ping=pool_pre_ping)
+    return create_engine(url, pool_pre_ping=pool_pre_ping, hide_parameters=True,
+                         connect_args={"connect_timeout": 4})
+
+
+@contextmanager
+def migration_lock(engine: Engine) -> Iterator[None]:
+    # The legacy helpers open and commit their own connections. Hold a separate
+    # transaction for the whole CLI so competing migrations cannot interleave.
+    with engine.begin() as conn:
+        if not conn.execute(text("SELECT pg_try_advisory_xact_lock(740291801)")).scalar_one():
+            raise DeploymentAccessError("Another migration is running.")
+        yield
 
 
 def run_migrations_and_seed(engine: Engine) -> list[str]:
@@ -166,152 +173,164 @@ def ensure_app_role_and_grants(
     Uses psycopg2.sql composition on the raw DBAPI cursor so identifiers are
     safely quoted and passwords are never interpolated into raw SQL text.
     """
-    raw_conn = engine.raw_connection()
+    if admin_user == app_user:
+        raise DeploymentAccessError("Application and admin roles must differ.")
     try:
-        raw_conn.autocommit = False
-        with raw_conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (app_user,))
-            exists = cur.fetchone() is not None
+        with engine.begin() as conn:
+            driver: Any = conn.connection.driver_connection
+            with driver.cursor() as cur:
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (app_user,))
+                exists = cur.fetchone() is not None
 
-            role_id = sql.Identifier(app_user)
-            db_id = sql.Identifier(database)
-            admin_id = sql.Identifier(admin_user)
+                role_id = sql.Identifier(app_user)
+                db_id = sql.Identifier(database)
+                admin_id = sql.Identifier(admin_user)
 
-            if exists:
+                verifier = encrypt_password(app_password, app_user, cur, "scram-sha-256")
+                if exists:
+                    _exec_psycopg(
+                        cur,
+                        sql.SQL(
+                            "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB "
+                            "NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %s"
+                        ).format(role_id),
+                        (verifier,),
+                    )
+                else:
+                    _exec_psycopg(
+                        cur,
+                        sql.SQL(
+                            "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB "
+                            "NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %s"
+                        ).format(role_id),
+                        (verifier,),
+                    )
+
+                # This database is dedicated to this stack. PostgreSQL grants
+                # TEMP to PUBLIC by default, even for newly created DML roles.
+                _exec_psycopg(cur, sql.SQL("REVOKE TEMP ON DATABASE {} FROM PUBLIC").format(db_id))
+                _exec_psycopg(
+                    cur,
+                    sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(db_id, role_id),
+                )
+                _exec_psycopg(
+                    cur,
+                    sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(role_id),
+                )
+                _exec_psycopg(
+                    cur,
+                    sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(role_id),
+                )
                 _exec_psycopg(
                     cur,
                     sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB "
-                        "NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %s"
+                        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}"
                     ).format(role_id),
-                    (app_password,),
                 )
-            else:
                 _exec_psycopg(
                     cur,
                     sql.SQL(
-                        "CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB "
-                        "NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %s"
+                        "REVOKE UPDATE ON ALL SEQUENCES IN SCHEMA public FROM {}"
                     ).format(role_id),
-                    (app_password,),
                 )
-
-            _exec_psycopg(
-                cur,
-                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(db_id, role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL(
-                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}"
-                ).format(role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL(
-                    "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {}"
-                ).format(role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL(
-                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
-                    "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}"
-                ).format(admin_id, role_id),
-            )
-            _exec_psycopg(
-                cur,
-                sql.SQL(
-                    "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
-                    "GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {}"
-                ).format(admin_id, role_id),
-            )
-        raw_conn.commit()
+                _exec_psycopg(
+                    cur,
+                    sql.SQL(
+                        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}"
+                    ).format(role_id),
+                )
+                _exec_psycopg(
+                    cur,
+                    sql.SQL(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+                        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}"
+                    ).format(admin_id, role_id),
+                )
+                _exec_psycopg(
+                    cur,
+                    sql.SQL(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+                        "REVOKE UPDATE ON SEQUENCES FROM {}"
+                    ).format(admin_id, role_id),
+                )
+                _exec_psycopg(
+                    cur,
+                    sql.SQL(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA public "
+                        "GRANT USAGE, SELECT ON SEQUENCES TO {}"
+                    ).format(admin_id, role_id),
+                )
+            if not _verify_role(conn, app_user).ok:
+                raise DeploymentAccessError("Unsafe application role.")
     except Exception:
-        raw_conn.rollback()
         raise DeploymentAccessError("Failed to provision least-privilege application role.") from None
-    finally:
-        raw_conn.close()
 
 
 def verify_app_role_least_privilege(engine: Engine, *, app_user: str) -> RoleVerificationResult:
-    """Verify the app role exists, has no elevated flags, and holds DML-only grants."""
-    issues: list[str] = []
     with engine.connect() as conn:
-        role_row = conn.execute(
-            text(
-                "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, "
-                "rolreplication, rolbypassrls "
-                "FROM pg_roles WHERE rolname = :role_name;"
-            ),
-            {"role_name": app_user},
-        ).fetchone()
+        return _verify_role(conn, app_user)
 
-        if role_row is None:
-            return RoleVerificationResult(ok=False, issues=("app role does not exist",))
 
-        can_login, is_super, is_createdb, is_createrole, is_repl, is_bypassrls = role_row
-        if not can_login:
-            issues.append("app role lacks LOGIN")
-        if is_super:
-            issues.append("app role must not be SUPERUSER")
-        if is_createdb:
-            issues.append("app role must not have CREATEDB")
-        if is_createrole:
-            issues.append("app role must not have CREATEROLE")
-        if is_repl:
-            issues.append("app role must not have REPLICATION")
-        if is_bypassrls:
-            issues.append("app role must not have BYPASSRLS")
+def _verify_role(conn: Connection, app_user: str) -> RoleVerificationResult:
+    issues: list[str] = []
+    params = {"role_name": app_user}
+    role = conn.execute(text("""
+        SELECT rolcanlogin, rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls,
+               EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid),
+               has_database_privilege(r.oid, current_database(), 'CONNECT'),
+               has_database_privilege(r.oid, current_database(), 'CREATE, TEMP, CONNECT WITH GRANT OPTION'),
+               has_schema_privilege(r.oid, 'public', 'USAGE'),
+               EXISTS (SELECT FROM pg_namespace n WHERE has_schema_privilege(r.oid, n.oid, 'CREATE')),
+               has_schema_privilege(r.oid, 'public', 'USAGE WITH GRANT OPTION')
+          FROM pg_roles r WHERE rolname = :role_name
+    """), params).first()
+    if not role:
+        return RoleVerificationResult(False, ("app role does not exist",))
+    login, elevated, membership, connect, db_ddl, usage, schema_ddl, delegate = role
+    if not login or elevated or membership:
+        issues.append("invalid login, elevated role attributes or role membership")
+    if not connect or not usage or db_ddl or schema_ddl or delegate:
+        issues.append("unsafe database or schema privileges")
 
-        has_schema_usage = conn.execute(
-            text("SELECT has_schema_privilege(:role_name, 'public', 'USAGE');"),
-            {"role_name": app_user},
-        ).scalar()
-        if not has_schema_usage:
-            issues.append("app role lacks USAGE on schema public")
-
-        has_schema_create = conn.execute(
-            text("SELECT has_schema_privilege(:role_name, 'public', 'CREATE');"),
-            {"role_name": app_user},
-        ).scalar()
-        if has_schema_create:
-            issues.append("app role must not have CREATE on schema public")
-
-        for table in EXPECTED_TABLES:
-            qualified = f"public.{table}"
-            for privilege in _TABLE_PRIVILEGES:
-                has_priv = conn.execute(
-                    text("SELECT has_table_privilege(:role_name, :tbl, :priv);"),
-                    {"role_name": app_user, "tbl": qualified, "priv": privilege},
-                ).scalar()
-                if not has_priv:
+    # Inspect the catalogs by OID, including sequences invisible in the
+    # restricted role's information_schema views, and column-only grants.
+    tables = conn.execute(text("""
+        SELECT c.relname,
+               has_table_privilege(:role_name, c.oid, 'SELECT'),
+               has_table_privilege(:role_name, c.oid, 'INSERT'),
+               has_table_privilege(:role_name, c.oid, 'UPDATE'),
+               has_table_privilege(:role_name, c.oid, 'DELETE'),
+               has_table_privilege(:role_name, c.oid,
+                   'TRUNCATE, TRIGGER, REFERENCES, MAINTAIN, DELETE WITH GRANT OPTION')
+               OR has_any_column_privilege(:role_name, c.oid,
+                   'REFERENCES, SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION')
+               OR c.relowner = (SELECT oid FROM pg_roles WHERE rolname = :role_name)
+          FROM pg_class c
+         WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p','v','m','f')
+    """), params).all()
+    present = set()
+    for table, select, insert, update, delete, excessive in tables:
+        present.add(table)
+        if excessive:
+            issues.append("app role has forbidden table or column privileges")
+        if table in EXPECTED_TABLES:
+            for privilege, granted in zip(_TABLE_PRIVILEGES, (select, insert, update, delete)):
+                if not granted:
                     issues.append(f"app role lacks {privilege} on {table}")
+    if not present.issuperset(EXPECTED_TABLES):
+        issues.append("expected tables missing")
 
-        sequence_rows = conn.execute(
-            text(
-                "SELECT sequence_name FROM information_schema.sequences "
-                "WHERE sequence_schema = 'public';"
-            )
-        ).fetchall()
-        for (seq_name,) in sequence_rows:
-            qualified_seq = f"public.{seq_name}"
-            for privilege in ("USAGE", "SELECT"):
-                has_seq_priv = conn.execute(
-                    text("SELECT has_sequence_privilege(:role_name, :seq, :priv);"),
-                    {"role_name": app_user, "seq": qualified_seq, "priv": privilege},
-                ).scalar()
-                if not has_seq_priv:
-                    issues.append(f"app role lacks {privilege} on sequence {seq_name}")
-
+    if conn.execute(text("""
+        SELECT EXISTS (
+            SELECT FROM pg_class c
+             WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'S'
+               AND (NOT has_sequence_privilege(:role_name, c.oid, 'USAGE')
+                 OR NOT has_sequence_privilege(:role_name, c.oid, 'SELECT')
+                 OR has_sequence_privilege(:role_name, c.oid,
+                     'UPDATE, USAGE WITH GRANT OPTION, SELECT WITH GRANT OPTION'))
+        )
+    """), params).scalar_one():
+        issues.append("app role must have only USAGE and SELECT on public sequences")
     return RoleVerificationResult(ok=not issues, issues=tuple(issues))
 
 
@@ -327,7 +346,7 @@ def check_database_readiness(engine: Engine) -> DatabaseReadiness:
             table_rows = conn.execute(
                 text(
                     "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = 'public';"
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
                 )
             ).fetchall()
             present_tables = {row[0] for row in table_rows}
@@ -378,17 +397,20 @@ def probe_loopback_http(url: str, *, timeout_seconds: float = 5.0) -> tuple[bool
             status_code = getattr(response, "status", response.getcode())
             if status_code != 200:
                 return False, f"unexpected HTTP status {status_code}"
-            body = response.read(4096)
+            body = response.read(4097)
+            if len(body) > 4096:
+                return False, "oversized health response"
     except HTTPError as exc:
+        exc.close()
         return False, f"unexpected HTTP status {exc.code}"
     except URLError:
         return False, "loopback HTTP connection failed"
-    except OSError:
+    except (OSError, HTTPException, ValueError):
         return False, "loopback HTTP request failed"
 
     try:
         payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         return False, "health response was not valid JSON"
 
     if not isinstance(payload, dict) or payload.get("status") != "ok":
@@ -398,23 +420,24 @@ def probe_loopback_http(url: str, *, timeout_seconds: float = 5.0) -> tuple[bool
 
 
 def probe_loopback_status(
-    url: str, *, expected_status: int, timeout_seconds: float = 5.0
+    url: str, *, expected_status: int, host: str, timeout_seconds: float = 5.0
 ) -> tuple[bool, str]:
     """
     Perform a loopback HTTP GET probe ignoring proxy env vars and redirects,
     expecting an exact HTTP status code (e.g., 403 for auth fail-closed check).
     """
     opener = build_opener(ProxyHandler({}), _NoRedirectHandler())
-    request = Request(url, method="GET", headers={"Accept": "application/json"})
+    request = Request(url, method="GET", headers={"Accept": "application/json", "Host": host})
     actual_status: int | None = None
     try:
         with opener.open(request, timeout=timeout_seconds) as response:
             actual_status = int(getattr(response, "status", response.getcode()))
     except HTTPError as exc:
+        exc.close()
         actual_status = int(exc.code)
     except URLError:
         return False, "loopback HTTP connection failed"
-    except OSError:
+    except (OSError, HTTPException, ValueError):
         return False, "loopback HTTP request failed"
 
     if actual_status != expected_status:

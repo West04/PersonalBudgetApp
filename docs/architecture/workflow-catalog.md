@@ -273,11 +273,14 @@ load transaction via transaction_access.get_transaction_by_id
 ```text
 validate MigrateSettings from env (distinct admin vs app role, valid host/port/idents/Fernet key)
 -> create admin SQLAlchemy engine (URL.create)
+-> acquire a database advisory lock for this run or fail cleanly
 -> run create_all() + 10 idempotent PostgreSQL migrations + init_db()
 -> create/update least-privilege app role (NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS)
--> grant CONNECT/USAGE and DML-only privileges on public tables/sequences; revoke CREATE on public; set default privileges
+-> use a SCRAM password verifier, revoke TEMP from PUBLIC on the dedicated database and revoke schema CREATE from the app
+-> grant CONNECT, schema USAGE, table DML and sequence USAGE/SELECT, including defaults
+-> check memberships, grant options and DDL restrictions before committing the role changes
 -> verify app role flags and privileges via pg_roles / has_schema_privilege / has_table_privilege / has_sequence_privilege
--> verify expected tables and migrated columns exist
+-> verify expected tables and ORM columns exist and release the lock
 -> print sanitized revision summary (or sanitized failure message to stderr; never logs SQL, params, or secrets)
 ```
 
@@ -292,8 +295,8 @@ validate MigrateSettings from env (distinct admin vs app role, valid host/port/i
 ```text
 validate HealthcheckSettings from env (least-privilege app credentials + APP_PORT + AUTH_MODE)
 -> GET http://127.0.0.1:<APP_PORT>/api/health (ProxyHandler({}), redirects disabled) -> require 200 + {"status": "ok"}
--> if AUTH_MODE=tailscale_header: GET http://127.0.0.1:<APP_PORT>/api/accounts/ without identity header -> require HTTP 403
--> connect to PostgreSQL with app role and inspect SELECT 1, expected tables, and migrated columns
+-> if AUTH_MODE=tailscale_header: GET http://127.0.0.1:<APP_PORT>/api/accounts/ using PUBLIC_ORIGIN Host without identity header -> require HTTP 403
+-> connect with the app role, verify privileges, SELECT 1, expected tables and ORM columns
 -> exit 0 if all checks pass; exit 1 with sanitized stderr reason otherwise
 ```
 

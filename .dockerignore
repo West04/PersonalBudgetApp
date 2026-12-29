@@ -3,25 +3,33 @@
 **
 
 # Backend Python runtime sources
-!backend/
-!backend/**
+!backend/requirements.txt
+!backend/**/*.py
 
 # Frontend sources required to generate static SPA assets
-!frontend/
 !frontend/package.json
 !frontend/package-lock.json
 !frontend/nuxt.config.ts
 !frontend/tsconfig.json
-!frontend/app/
-!frontend/app/**
-!frontend/public/
-!frontend/public/**
+!frontend/app/**/*.vue
+!frontend/app/**/*.css
+!frontend/app/**/*.ts
+!frontend/public/favicon.ico
+!frontend/public/robots.txt
 
 # Explicit exclusions overriding allowlist globs
 **/.git
 **/.git/**
-**/.env
-**/.env.*
+**/.env*
+**/.env*/**
+**/.venv*/**
+**/venv/**
+**/build/**
+**/dist/**
+**/.cache/**
+**/.mypy_cache/**
+**/.ruff_cache/**
+**/*.egg-info/**
 **/node_modules
 **/node_modules/**
 **/.nuxt

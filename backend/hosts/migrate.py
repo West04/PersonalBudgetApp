@@ -16,7 +16,6 @@ from typing import Mapping
 
 from pydantic import ValidationError
 
-from ..access import deployment_access
 from .config import MigrateSettings
 
 
@@ -40,6 +39,8 @@ def run_migrate(env: Mapping[str, str] | None = None) -> int:
 
     engine = None
     try:
+        from ..access import deployment_access
+
         engine = deployment_access.create_db_engine(
             host=settings.postgres_host,
             port=settings.postgres_port,
@@ -52,40 +53,38 @@ def run_migrate(env: Mapping[str, str] | None = None) -> int:
         return 1
 
     try:
-        applied = deployment_access.run_migrations_and_seed(engine)
-        deployment_access.ensure_app_role_and_grants(
-            engine,
-            database=settings.postgres_database,
-            admin_user=settings.postgres_admin_user,
-            app_user=settings.postgres_app_user,
-            app_password=settings.postgres_app_password.get_secret_value(),
-        )
-        verification = deployment_access.verify_app_role_least_privilege(
-            engine,
-            app_user=settings.postgres_app_user,
-        )
-        if not verification.ok:
-            print(
-                f"Migration failed least-privilege verification: {'; '.join(verification.issues)}.",
-                file=sys.stderr,
+        with deployment_access.migration_lock(engine):
+            applied = deployment_access.run_migrations_and_seed(engine)
+            deployment_access.ensure_app_role_and_grants(
+                engine,
+                database=settings.postgres_database,
+                admin_user=settings.postgres_admin_user,
+                app_user=settings.postgres_app_user,
+                app_password=settings.postgres_app_password.get_secret_value(),
             )
-            return 1
+            verification = deployment_access.verify_app_role_least_privilege(
+                engine,
+                app_user=settings.postgres_app_user,
+            )
+            if not verification.ok:
+                print(
+                    f"Migration failed least-privilege verification: {'; '.join(verification.issues)}.",
+                    file=sys.stderr,
+                )
+                return 1
 
-        readiness = deployment_access.check_database_readiness(engine)
-        if not readiness.ok:
-            print("Migration failed schema readiness verification.", file=sys.stderr)
-            return 1
+            readiness = deployment_access.check_database_readiness(engine)
+            if not readiness.ok:
+                print("Migration failed schema readiness verification.", file=sys.stderr)
+                return 1
 
         print(
             f"Migration complete (revision={readiness.schema_revision}, "
             f"applied={len(applied)})."
         )
         return 0
-    except deployment_access.DeploymentAccessError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"Migration failed ({type(exc).__name__}).", file=sys.stderr)
+    except Exception:
+        print("Migration failed during schema, seed or role verification.", file=sys.stderr)
         return 1
     finally:
         if engine is not None:

@@ -3,6 +3,8 @@ set -e
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 cd "$DIR"
+# compose.yaml is reserved for Coolify. Keep dev and display on the original stack.
+export COMPOSE_FILE=docker-compose.yml
 
 cmd="${1:-status}"
 subcmd="${2:-}"

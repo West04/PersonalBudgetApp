@@ -19,7 +19,7 @@ BACKEND_DIR = REPO_ROOT / "backend"
 
 
 def _iter_python_files(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.glob("*.py") if p.is_file() and p.name != "__init__.py")
+    return sorted(p for p in directory.rglob("*.py") if p.is_file())
 
 
 def _extract_imports(path: Path) -> set[str]:
@@ -39,6 +39,7 @@ def _extract_imports(path: Path) -> set[str]:
                     imports.add(target)
             elif node.module:
                 imports.add(node.module)
+                imports.update(f'{node.module}.{alias.name}' for alias in node.names)
     return imports
 
 
@@ -175,3 +176,25 @@ def test_hosts_contain_no_direct_db_drivers_sql_or_http_clients():
             violations.append(f"{path.relative_to(REPO_ROOT)} calls {bad_calls}")
 
     assert not violations, "Host layer boundary violations:\n" + "\n".join(violations)
+
+
+def test_boundary_scan_includes_packages_and_absolute_from_imports(tmp_path):
+    package = tmp_path / "sub"
+    package.mkdir()
+    module = package / "__init__.py"
+    module.write_text("from backend import database\nfrom urllib import request\n")
+    assert module in _iter_python_files(tmp_path)
+    assert {"backend.database", "urllib.request"} <= _extract_imports(module)
+
+
+def test_dev_commands_target_legacy_compose(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\necho "$COMPOSE_FILE $*"\n')
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    result = subprocess.run(["bash", "manage.sh", "start", "dev"], check=True,
+                            capture_output=True, text=True)
+    assert "docker-compose.yml" in result.stdout
