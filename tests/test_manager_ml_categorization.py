@@ -295,3 +295,30 @@ def test_automatic_retraining_trigger_when_stale(db_session):
     status_after = ml_categorization_manager.get_ml_status(db_session)
     assert status_after.status == "Ready"
     assert status_after.trained_revision > trained_rev
+
+
+@pytest.mark.parametrize("stage", ["flush", "commit", "first_commit"])
+def test_metadata_write_failure_preserves_active_model(db_session, monkeypatch, caplog, stage):
+    from pathlib import Path
+    _seed_sample_dataset(db_session)
+    if stage != "first_commit":
+        old = ml_model_access.save_candidate_model({"old": True})
+        ml_model_access.activate_candidate_model(old)
+    active = Path(ml_model_access.get_active_model_path())
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("PRIVATE SQL")
+
+    if stage == "flush":
+        monkeypatch.setattr(ml_model_access, "update_model_metadata_after_training", fail)
+    else:
+        monkeypatch.setattr(db_session, "commit", fail)
+
+    ok, message, activated, _ = ml_categorization_manager.retrain_model(db_session, force=True)
+    assert not ok and not activated
+    assert "PRIVATE" not in message + caplog.text
+    if stage == "first_commit":
+        assert not list(active.parent.iterdir())
+    else:
+        assert ml_model_access.load_active_model() == {"old": True}
+        assert list(active.parent.iterdir()) == [active]

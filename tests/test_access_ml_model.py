@@ -204,3 +204,49 @@ def test_get_ml_training_examples_enforces_label_policy(in_memory_db):
     assert tx_transfer.transaction_id not in example_ids
     assert tx_uncat.transaction_id not in example_ids
     assert len(examples) == 3
+
+
+def test_candidates_are_independent_and_cleanup_partial_writes(temp_model_dir, monkeypatch):
+    from pathlib import Path
+    first = ml_model_access.save_candidate_model({"version": 1})
+    second = ml_model_access.save_candidate_model({"version": 2})
+    assert first != second
+    ml_model_access.activate_candidate_model(first)
+    assert ml_model_access.load_active_model() == {"version": 1}
+    ml_model_access.activate_candidate_model(second)
+    assert ml_model_access.load_active_model() == {"version": 2}
+
+    def fail(*_args):
+        raise OSError("failed to write")
+    monkeypatch.setattr(ml_model_access.joblib, "dump", fail)
+    with pytest.raises(OSError):
+        ml_model_access.save_candidate_model({"version": 3})
+    assert list(Path(temp_model_dir).iterdir()) == [Path(ml_model_access.get_active_model_path())]
+
+
+def test_corrupt_missing_and_symlinked_model(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+    monkeypatch.setattr(ml_model_access, "DEFAULT_MODEL_DIR", str(tmp_path / "models"))
+    active = Path(ml_model_access.get_active_model_path())
+    assert ml_model_access.load_active_model() is None
+    active.write_bytes(b"invalid")
+    assert ml_model_access.load_active_model() is None
+    active.unlink()
+    outside = tmp_path / "outside.joblib"
+    ml_model_access.joblib.dump({"private": True}, outside)
+    active.symlink_to(outside)
+    assert not ml_model_access.artifact_exists()
+    assert ml_model_access.load_active_model() is None
+    with pytest.raises(ValueError):
+        ml_model_access.activate_candidate_model(str(outside))
+    assert outside.exists()
+
+
+def test_late_failure_does_not_undo_newer_activation(temp_model_dir):
+    first = ml_model_access.save_candidate_model({"version": 1})
+    second = ml_model_access.save_candidate_model({"version": 2})
+    with pytest.raises(RuntimeError):
+        with ml_model_access.reversible_activation(first):
+            ml_model_access.activate_candidate_model(second)
+            raise RuntimeError("late commit error")
+    assert ml_model_access.load_active_model() == {"version": 2}

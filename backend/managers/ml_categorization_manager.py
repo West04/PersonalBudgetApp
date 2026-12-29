@@ -41,6 +41,7 @@ from ..domain.ml_categorization import (
     MIN_DEPLOYABLE_EXAMPLES,
     MIN_DEPLOYABLE_CATEGORIES,
     MerchantFrequencyBaseline,
+    MLEvaluationMetrics,
     build_feature_text,
     create_ml_pipeline,
     evaluate_classifier,
@@ -98,9 +99,8 @@ def retrain_model(
     2. Validates minimum example count and category diversity.
     3. Builds stable feature text and evaluates candidate against held-out split and merchant baseline.
     4. Enforces safety gates against existing active model.
-    5. Serializes candidate to temporary file, validates deserialization, and replaces active model atomically.
-    6. Updates metadata and commits.
-    If training fails at any step, rolls back and preserves existing active model intact.
+    5. Validates a temporary candidate and flushes its metadata.
+    6. Replaces the active file atomically and commits, restoring it on commit failure.
     Returns (success, message, model_activated, updated_status).
     """
     meta = ml_model_access.get_model_metadata(db)
@@ -146,8 +146,8 @@ def retrain_model(
                 random_state=DEFAULT_RANDOM_STATE,
                 stratify=None,
             )
-    except Exception as exc:
-        logger.warning("Train/test split fallback: %s", exc)
+    except Exception:
+        logger.warning("Train/test split fallback")
         X_train, X_test, y_train, y_test, m_train, m_test = (
             X_texts, X_texts, y_labels, y_labels, merchants, merchants
         )
@@ -189,8 +189,8 @@ def retrain_model(
                     total_dataset_size=total_examples,
                     class_distribution=dict(class_counts),
                 )
-            except Exception as exc:
-                logger.warning("Active model failed holdout evaluation on candidate split: %s", exc)
+            except Exception:
+                logger.warning("Active model failed holdout evaluation on candidate split")
 
         passes_criteria, reason = should_activate_candidate(
             candidate_metrics=metrics,
@@ -212,11 +212,7 @@ def retrain_model(
         # Serialize candidate to temp file and validate load
         temp_path = ml_model_access.save_candidate_model(final_pipeline)
 
-        # Atomically activate candidate
-        ml_model_access.activate_candidate_model(temp_path)
-        temp_path = None
-
-        # Update metadata
+        # Flush first so PostgreSQL serializes activations on the metadata row.
         ml_model_access.update_model_metadata_after_training(
             db=db,
             trained_revision=meta.current_training_revision,
@@ -228,7 +224,9 @@ def retrain_model(
             coverage=metrics.coverage,
             status_message=f"Trained on {total_examples} examples (Accuracy: {metrics.accuracy:.1%}, F1: {metrics.macro_f1:.2f})",
         )
-        db.commit()
+        with ml_model_access.reversible_activation(temp_path):
+            temp_path = None
+            db.commit()
 
         success_msg = (
             f"Model successfully trained and activated with {total_examples} examples "
@@ -237,12 +235,12 @@ def retrain_model(
         )
         return True, success_msg, True, get_ml_status(db)
 
-    except Exception as exc:
+    except Exception:
         db.rollback()
         if temp_path:
             ml_model_access.cleanup_temp_candidate(temp_path)
-        logger.exception("ML model training failed: %s", exc)
-        return False, f"Training failed: {exc}", False, get_ml_status(db)
+        logger.error("ML model training failed")
+        return False, "Training failed", False, get_ml_status(db)
 
 
 def ensure_model_freshness(db: Session) -> None:

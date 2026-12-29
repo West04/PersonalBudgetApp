@@ -7,11 +7,14 @@ Coordinates:
 3. Managing local joblib model artifact serialization, atomic replacement, and file I/O.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import logging
 import os
+import tempfile
 from typing import Any, Optional, Sequence
 from uuid import UUID
 import joblib
@@ -27,7 +30,7 @@ DEFAULT_MODEL_DIR = os.getenv(
     os.path.join(os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), "data", "models"),
 )
 ACTIVE_MODEL_FILENAME = "active_model.joblib"
-TEMP_CANDIDATE_FILENAME = "candidate_model_temp.joblib"
+CANDIDATE_PREFIX = "candidate_model_"
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,9 @@ class MLTrainingExample:
 def get_model_storage_dir() -> str:
     """Returns absolute path to the local model storage directory, creating it if needed."""
     model_dir = os.path.abspath(DEFAULT_MODEL_DIR)
+    if (not os.path.isabs(DEFAULT_MODEL_DIR) or model_dir == os.path.sep
+            or ".." in DEFAULT_MODEL_DIR.split(os.path.sep) or os.path.islink(model_dir)):
+        raise ValueError("Unsafe model directory")
     os.makedirs(model_dir, exist_ok=True)
     return model_dir
 
@@ -51,71 +57,88 @@ def get_active_model_path() -> str:
 
 
 def get_temp_candidate_path() -> str:
-    return os.path.join(get_model_storage_dir(), TEMP_CANDIDATE_FILENAME)
+    # os.replace must stay on the model volume, even when JOBLIB_TEMP_FOLDER=/tmp.
+    with tempfile.NamedTemporaryFile(dir=get_model_storage_dir(), prefix=CANDIDATE_PREFIX,
+                                     suffix=".joblib", delete=False) as candidate:
+        return candidate.name
+
+
+def _is_candidate(path: str) -> bool:
+    return (os.path.dirname(path) == get_model_storage_dir()
+            and os.path.basename(path).startswith(CANDIDATE_PREFIX)
+            and path.endswith(".joblib") and not os.path.islink(path))
 
 
 def artifact_exists() -> bool:
-    """Checks whether the active serialized model artifact exists on disk."""
-    return os.path.isfile(get_active_model_path())
+    try:
+        path = get_active_model_path()
+        return not os.path.islink(path) and os.path.isfile(path)
+    except (OSError, ValueError):
+        return False
 
 
 def get_model_artifact_size_bytes() -> int:
-    """Returns size of active model artifact in bytes, or 0 if missing."""
-    p = get_active_model_path()
-    return os.path.getsize(p) if os.path.isfile(p) else 0
+    return os.path.getsize(get_active_model_path()) if artifact_exists() else 0
 
 
 def load_active_model() -> Optional[Any]:
-    """
-    Loads and deserializes the active model pipeline from disk using joblib.
-    Returns None if the artifact does not exist or fails to load.
-    """
-    path = get_active_model_path()
-    if not os.path.isfile(path):
+    if not artifact_exists():
         return None
     try:
-        return joblib.load(path)
-    except Exception as exc:
-        logger.warning("Failed to load active ML model from %s: %s", path, exc)
+        with os.fdopen(os.open(get_active_model_path(), os.O_RDONLY | os.O_NOFOLLOW), "rb") as model:
+            return joblib.load(model)
+    except Exception:
+        logger.warning("Failed to load active ML model")
         return None
 
 
 def save_candidate_model(pipeline: Any) -> str:
-    """
-    Serializes a candidate pipeline to a temporary artifact file and validates load.
-    Returns the path to the validated temporary file.
-    """
     temp_path = get_temp_candidate_path()
-    if os.path.exists(temp_path):
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
-
-    joblib.dump(pipeline, temp_path)
-    # Validate deserialization
-    loaded = joblib.load(temp_path)
-    if loaded is None:
-        raise ValueError("Candidate model failed round-trip validation.")
-    return temp_path
+    try:
+        with os.fdopen(os.open(temp_path, os.O_RDWR | os.O_NOFOLLOW), "w+b") as candidate:
+            joblib.dump(pipeline, candidate)
+            candidate.seek(0)
+            if joblib.load(candidate) is None:
+                raise ValueError("Candidate model failed round-trip validation.")
+        return temp_path
+    except Exception:
+        cleanup_temp_candidate(temp_path)
+        raise
 
 
 def activate_candidate_model(temp_path: str) -> None:
-    """
-    Atomically activates the candidate model by replacing the active model file.
-    POSIX os.replace guarantees atomic replacement.
-    """
-    active_path = get_active_model_path()
-    os.replace(temp_path, active_path)
+    if not _is_candidate(temp_path) or not os.path.isfile(temp_path):
+        raise ValueError("Invalid model candidate")
+    os.replace(temp_path, get_active_model_path())
+
+
+@contextmanager
+def reversible_activation(temp_path: str) -> Iterator[None]:
+    """Keep a private hard link to the old artifact during the manager's commit."""
+    active = get_active_model_path()
+    candidate = os.stat(temp_path, follow_symlinks=False)
+    with tempfile.TemporaryDirectory(dir=get_model_storage_dir(), ignore_cleanup_errors=True) as work:
+        previous = os.path.join(work, "previous.joblib")
+        if artifact_exists():
+            os.link(active, previous, follow_symlinks=False)
+        activate_candidate_model(temp_path)
+        try:
+            yield
+        except BaseException:
+            # Don't undo a newer activation if this writer lost its connection.
+            if os.path.samestat(os.stat(active, follow_symlinks=False), candidate):
+                if os.path.exists(previous):
+                    os.replace(previous, active)
+                else:
+                    os.unlink(active)
+            raise
 
 
 def cleanup_temp_candidate(temp_path: Optional[str] = None) -> None:
-    """Safely removes candidate temporary file if it exists."""
-    p = temp_path or get_temp_candidate_path()
-    if p and os.path.isfile(p):
+    if temp_path and _is_candidate(temp_path):
         try:
-            os.remove(p)
-        except OSError:
+            os.remove(temp_path)
+        except FileNotFoundError:
             pass
 
 

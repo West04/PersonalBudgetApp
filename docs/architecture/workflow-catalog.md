@@ -179,10 +179,14 @@ load metadata/training examples
 -> train candidate + baseline
 -> evaluate candidate
 -> apply activation policy
--> if activated, write/replace artifact
--> update metadata
--> commit/rollback and cleanup
+-> serialize and validate a private candidate on the model volume
+-> flush metadata, holding the PostgreSQL row lock while replacing the active file
+-> atomically replace the file and commit in the manager
+-> on commit exception, restore the prior file if the candidate is still active
+-> roll back failed database work and clean up temporary files
 ```
+
+The manager owns the transaction. The model accessor owns filesystem operations. File replacement and PostgreSQL commit are separate, so after an interrupted or ambiguous commit verify the artifact and metadata together or retrain.
 
 ## Retroactive categorization-rule application
 
