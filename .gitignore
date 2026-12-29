@@ -47,8 +47,8 @@ instance/
 # Environment files
 # ---------------------------------
 .env
-.env.*        # e.g., .env.local, .env.prod
-!.env.example # keep the example file
+.env.*
+!.env.example
 
 # ---------------------------------
 # IDEs and Editors
@@ -76,6 +76,7 @@ Thumbs.db
 # ---------------------------------
 .nuxt
 .output
+frontend/dist
 node_modules
 
 
@@ -96,4 +97,7 @@ data/models/
 # Backups and Database Dumps
 # ---------------------------------
 *.dump
+*.pgdump
+*.sql.gz
+ml_models.tar.gz
 *.dmg

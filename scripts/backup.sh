@@ -1,115 +1,114 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
-
-# Encrypted backup for Budget App (PostgreSQL 18 custom dump + optional ML model volume).
-#
-# Required env vars:
-#   COMPOSE_PROJECT    Docker Compose project name for the target Coolify stack
-#   RESTIC_REPOSITORY  restic repository URL (off-host encrypted target)
-#   RESTIC_PASSWORD    restic repository passphrase (or RESTIC_PASSWORD_FILE)
-#
-# Optional env vars:
-#   POSTGRES_ADMIN_USER   Admin DB role used for pg_dump (defaults to reading from db container)
-#   POSTGRES_DATABASE     Database name (defaults to reading from db container)
-#   HEALTHCHECKS_URL      Healthchecks.io ping URL (start/success/fail)
-#   SKIP_ML_VOLUME        Set to "true" to skip backing up ml_models volume
-#   BACKUP_TMP_DIR        Temporary working directory (cleaned up automatically on exit)
+umask 077
+WORK_DIR=
 
 ping_healthcheck() {
-  local suffix="${1:-}"
-  if [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
-    local url="${HEALTHCHECKS_URL%/}${suffix}"
-    curl -fsS -m 10 --retry 3 "${url}" >/dev/null || true
-  fi
+  [[ -n "${HEALTHCHECKS_URL:-}" ]] || return 0
+  # Keep the ping key off the command line and reject curl config metacharacters.
+  [[ "$HEALTHCHECKS_URL" =~ ^https://[a-zA-Z0-9._:/-]+$ ]] || return 1
+  printf 'url = "%s"\n' "${HEALTHCHECKS_URL%/}${1:-}" |
+    curl -q --config - --fail --silent --max-time 10 --retry 3 >/dev/null 2>&1
 }
 
-cleanup() {
-  if [[ -n "${WORK_DIR:-}" && -d "${WORK_DIR}" ]]; then
-    rm -rf "${WORK_DIR}"
+finish_backup() {
+  local code=$?
+  trap - EXIT
+  if [[ -n "$WORK_DIR" ]]; then
+    rm -rf -- "$WORK_DIR" || code=1
   fi
-}
-
-on_error() {
-  local exit_code=$?
-  echo "Backup failed (exit=${exit_code})." >&2
-  ping_healthcheck "/fail"
-  cleanup
-  exit "${exit_code}"
-}
-
-trap on_error ERR
-trap cleanup EXIT
-
-: "${COMPOSE_PROJECT:?Set COMPOSE_PROJECT to the target Compose project name}"
-: "${RESTIC_REPOSITORY:?Set RESTIC_REPOSITORY to your encrypted restic repository}"
-
-if [[ -z "${RESTIC_PASSWORD:-}" && -z "${RESTIC_PASSWORD_FILE:-}" ]]; then
-  echo "Error: Set RESTIC_PASSWORD or RESTIC_PASSWORD_FILE." >&2
-  exit 1
-fi
-
-for cmd in docker restic curl; do
-  if ! command -v "${cmd}" >/dev/null 2>&1; then
-    echo "Error: Required command '${cmd}' not found." >&2
-    exit 1
-  fi
-done
-
-WORK_DIR="$(mktemp -d "${BACKUP_TMP_DIR:-/tmp}/budget-backup.XXXXXX")"
-chmod 700 "${WORK_DIR}"
-DUMP_FILE="${WORK_DIR}/budget_app.pgdump"
-ML_ARCHIVE="${WORK_DIR}/ml_models.tar.gz"
-
-ping_healthcheck "/start"
-
-# Resolve db container ID belonging strictly to the target Compose project
-DB_CONTAINER="$(docker ps \
-  --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" \
-  --filter "label=com.docker.compose.service=db" \
-  --format "{{.ID}}" | head -n 1)"
-
-if [[ -z "${DB_CONTAINER}" ]]; then
-  echo "Error: Could not find running 'db' container for project '${COMPOSE_PROJECT}'." >&2
-  exit 1
-fi
-
-DB_USER="${POSTGRES_ADMIN_USER:-$(docker exec "${DB_CONTAINER}" sh -c 'printf "%s" "$POSTGRES_USER"')}"
-DB_NAME="${POSTGRES_DATABASE:-$(docker exec "${DB_CONTAINER}" sh -c 'printf "%s" "$POSTGRES_DB"')}"
-
-echo "Creating PostgreSQL custom-format dump for project '${COMPOSE_PROJECT}'..."
-docker exec "${DB_CONTAINER}" pg_dump \
-  -U "${DB_USER}" \
-  -d "${DB_NAME}" \
-  -Fc \
-  --no-owner \
-  --no-acl \
-  > "${DUMP_FILE}"
-
-echo "Verifying dump archive readability with pg_restore --list..."
-docker exec -i "${DB_CONTAINER}" pg_restore --list < "${DUMP_FILE}" >/dev/null
-
-BACKUP_PATHS=("${DUMP_FILE}")
-
-if [[ "${SKIP_ML_VOLUME:-false}" != "true" ]]; then
-  ML_VOLUME="${COMPOSE_PROJECT}_ml_models"
-  if docker volume inspect "${ML_VOLUME}" >/dev/null 2>&1; then
-    echo "Archiving ML model volume '${ML_VOLUME}'..."
-    docker run --rm \
-      -v "${ML_VOLUME}:/source:ro" \
-      -v "${WORK_DIR}:/backup" \
-      alpine:3.21 \
-      tar -czf /backup/ml_models.tar.gz -C /source .
-    BACKUP_PATHS+=("${ML_ARCHIVE}")
+  if (( code != 0 )); then
+    echo "Backup failed (exit=$code)." >&2
+    ping_healthcheck /fail || echo "Failure notification failed." >&2
   else
-    echo "Note: Volume '${ML_VOLUME}' not found; skipping ML model archive."
+    ping_healthcheck || echo "Success notification failed." >&2
   fi
+  exit "$code"
+}
+
+trap finish_backup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+: "${COMPOSE_PROJECT:?Set COMPOSE_PROJECT}"
+: "${RESTIC_REPOSITORY:?Set RESTIC_REPOSITORY}"
+[[ "$COMPOSE_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || exit 1
+if [[ -z "${RESTIC_PASSWORD:-}" && ! -r "${RESTIC_PASSWORD_FILE:-}" ]]; then
+  echo "Set RESTIC_PASSWORD or a readable RESTIC_PASSWORD_FILE." >&2
+  exit 1
+fi
+for cmd in docker restic flock; do
+  command -v "$cmd" >/dev/null || { echo "Missing $cmd." >&2; exit 1; }
+done
+if [[ -n "${HEALTHCHECKS_URL:-}" ]]; then
+  command -v curl >/dev/null || exit 1
 fi
 
-echo "Uploading encrypted snapshot to restic..."
-restic backup \
-  --tag "budget-app" \
-  --tag "${COMPOSE_PROJECT}" \
-  "${BACKUP_PATHS[@]}"
+# Keep the lock inode between runs. The kernel releases the lock even on SIGKILL.
+exec 9>>"${BACKUP_TMP_DIR:-/tmp}/.budget-$COMPOSE_PROJECT.lock"
+flock -n 9 || { echo "Cannot acquire backup lock." >&2; exit 1; }
+WORK_DIR="$(mktemp -d "${BACKUP_TMP_DIR:-/tmp}/budget-backup.XXXXXX")"
+DUMP_FILE="$WORK_DIR/budget_app.pgdump"
+ML_ARCHIVE="$WORK_DIR/ml_models.tar.gz"
 
-echo "Backup completed successfully for project '${COMPOSE_PROJECT}'."
-ping_healthcheck ""
+ping_healthcheck /start || echo "Start notification failed." >&2
+
+container_id() {
+  local id
+  id=$(docker ps --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
+    --filter "label=com.docker.compose.service=$1" --format '{{.ID}}') || return 1
+  [[ "$id" =~ ^[a-f0-9]{12,64}$ ]] || { echo "Expected one running $1 container." >&2; return 1; }
+  printf '%s' "$id"
+}
+
+model_version() {
+  docker exec "$APP_CONTAINER" sh -ec '
+    cd /app/data/models
+    test ! -L active_model.joblib
+    if test -f active_model.joblib; then
+      stat -c "%d:%i:%s:%y:%z" active_model.joblib
+    else
+      echo missing
+    fi'
+}
+
+DB_CONTAINER=$(container_id db)
+DB_USER="${POSTGRES_ADMIN_USER:-$(docker exec "$DB_CONTAINER" sh -c 'printf "%s" "$POSTGRES_USER"')}"
+DB_NAME="${POSTGRES_DATABASE:-$(docker exec "$DB_CONTAINER" sh -c 'printf "%s" "$POSTGRES_DB"')}"
+[[ "$DB_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || exit 1
+
+if [[ "${SKIP_ML_VOLUME:-false}" != true ]]; then
+  APP_CONTAINER=$(container_id app)
+  ML_VOLUME=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/data/models"}}{{.Name}}{{end}}{{end}}' "$APP_CONTAINER")
+  [[ "$ML_VOLUME" == "${COMPOSE_PROJECT}_ml_models" ]] || exit 1
+  labels=$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}:{{index .Labels "com.docker.compose.volume"}}' "$ML_VOLUME")
+  [[ "$labels" == "$COMPOSE_PROJECT:ml_models" ]] || { echo "Model volume mismatch." >&2; exit 1; }
+  before=$(model_version)
+fi
+
+echo "Creating and checking PostgreSQL dump..."
+docker exec "$DB_CONTAINER" pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc --no-owner --no-acl > "$DUMP_FILE" 2>/dev/null
+docker exec -i "$DB_CONTAINER" pg_restore --list < "$DUMP_FILE" >/dev/null 2>&1
+BACKUP_PATHS=("$DUMP_FILE")
+
+if [[ "${SKIP_ML_VOLUME:-false}" != true ]]; then
+  # Read the verified live mount as the app user. Never create a missing volume
+  # or include a partial training candidate.
+  docker exec "$APP_CONTAINER" sh -ec '
+    cd /app/data/models
+    if test -f active_model.joblib; then
+      tar -czf - active_model.joblib
+    else
+      tar -czf - --files-from /dev/null
+    fi' > "$ML_ARCHIVE"
+  after=$(model_version)
+  [[ -n "$before" && "$before" == "$after" ]] || { echo "Model changed during dump." >&2; exit 1; }
+  BACKUP_PATHS+=("$ML_ARCHIVE")
+fi
+
+# Restic can echo repository URLs in diagnostics.
+echo "Uploading encrypted snapshot..."
+restic backup --tag budget-app --tag "$COMPOSE_PROJECT" "${BACKUP_PATHS[@]}" >/dev/null 2>&1
+echo "Backup completed for $COMPOSE_PROJECT."
