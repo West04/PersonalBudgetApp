@@ -1,6 +1,7 @@
 import os
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL
 from dotenv import load_dotenv
 from sqlalchemy.orm import sessionmaker, declarative_base
 
@@ -12,7 +13,14 @@ host = os.getenv("POSTGRES_HOST")
 port = os.getenv("POSTGRES_PORT")
 database = os.getenv("POSTGRES_DATABASE")
 
-DATABASE_URL = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{database}"
+DATABASE_URL = URL.create(
+    drivername="postgresql+psycopg2",
+    username=user,
+    password=password,
+    host=host,
+    port=int(port) if port else None,
+    database=database,
+).render_as_string(hide_password=False)
 
 engine = create_engine(DATABASE_URL)
 

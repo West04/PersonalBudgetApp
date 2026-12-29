@@ -1,0 +1,51 @@
+# Strict allowlist: ignore everything by default so secrets, local data,
+# git history, caches, and dev files never enter Docker build contexts.
+**
+
+# Backend Python runtime sources
+!backend/
+!backend/**
+
+# Frontend sources required to generate static SPA assets
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/nuxt.config.ts
+!frontend/tsconfig.json
+!frontend/app/
+!frontend/app/**
+!frontend/public/
+!frontend/public/**
+
+# Explicit exclusions overriding allowlist globs
+**/.git
+**/.git/**
+**/.env
+**/.env.*
+**/node_modules
+**/node_modules/**
+**/.nuxt
+**/.nuxt/**
+**/.output
+**/.output/**
+**/__pycache__
+**/__pycache__/**
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/.DS_Store
+**/.pytest_cache
+**/.pytest_cache/**
+**/*.log
+**/*.joblib
+**/*.dump
+**/*.sql
+**/*.sql.gz
+**/*.pgdump
+**/*.bak
+**/data
+**/data/**
+**/bank_statements
+**/bank_statements/**
+backend/Dockerfile
+frontend/Dockerfile

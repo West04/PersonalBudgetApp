@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies and dev checks
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest mypy httpx
+
+      - name: Validate Compose syntax (dummy env vars)
+        env:
+          POSTGRES_DATABASE: budget_app_ci
+          POSTGRES_ADMIN_USER: budget_admin_ci
+          POSTGRES_ADMIN_PASSWORD: dummy_admin_password_not_real
+          POSTGRES_APP_USER: budget_app_ci
+          POSTGRES_APP_PASSWORD: dummy_app_password_not_real
+          AUTH_MODE: tailscale_header
+          TAILSCALE_ALLOWED_LOGINS: owner@example.ts.net
+          HOST_PORT: "18080"
+        run: |
+          docker compose -f compose.yaml config --quiet
+          POSTGRES_PASSWORD=dummy_dev_password_not_real docker compose -f compose.dev.yaml config --quiet
+
+      - name: Check shell scripts
+        run: |
+          bash -n manage.sh scripts/backup.sh
+          shellcheck scripts/backup.sh manage.sh
+
+      - name: Type-check deployment host and access modules
+        run: |
+          mypy --ignore-missing-imports --follow-imports=silent backend/hosts backend/access/deployment_access.py
+
+      - name: Run architecture, deployment, unit, and frontend tests
+        run: |
+          pytest --noconftest \
+            tests/test_architecture.py \
+            tests/test_deployment_host.py \
+            tests/test_security.py \
+            tests/test_domain_*.py \
+            tests/test_unit_*.py \
+            tests/test_frontend_*.py
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:18
+        env:
+          POSTGRES_DB: budget_app_ci
+          POSTGRES_USER: budget_admin_ci
+          POSTGRES_PASSWORD: ci_admin_password_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U budget_admin_ci -d budget_app_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest httpx
+
+      - name: Run one-shot migrate CLI and verify least-privilege role
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DATABASE: budget_app_ci
+          POSTGRES_ADMIN_USER: budget_admin_ci
+          POSTGRES_ADMIN_PASSWORD: ci_admin_password_only
+          POSTGRES_APP_USER: budget_app_user_ci
+          POSTGRES_APP_PASSWORD: ci_app_password_only
+        run: python -m backend.hosts.migrate
+
+      - name: Verify production host with Tailscale header auth and healthcheck CLI
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DATABASE: budget_app_ci
+          POSTGRES_USER: budget_app_user_ci
+          POSTGRES_PASSWORD: ci_app_password_only
+          APP_PORT: "8000"
+          AUTH_MODE: tailscale_header
+          TAILSCALE_ALLOWED_LOGINS: owner@example.ts.net
+          MODEL_DIR: /tmp/budget-ci-models
+        run: |
+          mkdir -p /tmp/budget-ci-static /tmp/budget-ci-models
+          printf '<html>spa</html>' > /tmp/budget-ci-static/index.html
+          STATIC_DIR=/tmp/budget-ci-static \
+            uvicorn backend.hosts.production:create_app --factory --host 127.0.0.1 --port 8000 --no-proxy-headers --no-access-log &
+          APP_PID=$!
+          trap 'kill "${APP_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if python -m backend.hosts.healthcheck; then break; fi
+            sleep 1
+          done
+          python -m backend.hosts.healthcheck
+          # Verify unauthenticated API request returns 403 and allowed login reaches JSON 404 on unknown /api/*
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/does-not-exist)" = "403"
+          test "$(curl -sS -H 'Tailscale-User-Login: owner@example.ts.net' -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/does-not-exist)" = "404"
+          curl -sS -H 'Tailscale-User-Login: owner@example.ts.net' -D - http://127.0.0.1:8000/api/does-not-exist | grep -qi 'content-type: application/json'
+          kill "${APP_PID}"
+          wait "${APP_PID}" || true
+
+      - name: Run deployment host test suite (with DB/probe dependencies installed)
+        run: pytest --noconftest -v tests/test_deployment_host.py
+
+      - name: Run legacy live-server tests/test_decimal.py script against backend.main:app
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DATABASE: budget_app_ci
+          POSTGRES_USER: budget_admin_ci
+          POSTGRES_PASSWORD: ci_admin_password_only
+        run: |
+          uvicorn backend.main:app --host 127.0.0.1 --port 12344 &
+          APP_PID=$!
+          trap 'kill "${APP_PID}" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:12344/category-groups >/dev/null; then break; fi
+            sleep 1
+          done
+          # Note: tests/test_decimal.py currently prints responses without assertions.
+          python tests/test_decimal.py

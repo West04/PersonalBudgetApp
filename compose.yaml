@@ -1,0 +1,113 @@
+# Production / UAT Coolify deployment stack (raw Docker Compose mode).
+#
+# Topology:
+#   Tailscale Serve -> 127.0.0.1:${HOST_PORT:-8080} -> app:8000 (listener + storage)
+#   migrate (one-shot, storage only) -> db:5432 (storage only, no published port)
+#
+# Prod and UAT can share the same host by running as separate Coolify stacks
+# (distinct Compose project names -> isolated networks/volumes) with unique HOST_PORT values.
+#
+# Coolify note: disable "Build Time" access for all secret environment variables.
+
+services:
+  db:
+    image: postgres:18
+    command:
+      - postgres
+      - -c
+      - log_error_verbosity=terse
+      - -c
+      - log_min_error_statement=panic
+    environment:
+      POSTGRES_DB: ${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:?Set POSTGRES_ADMIN_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - storage
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "backend.hosts.migrate"]
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}
+      POSTGRES_ADMIN_USER: ${POSTGRES_ADMIN_USER:?Set POSTGRES_ADMIN_USER}
+      POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD}
+      PLAID_TOKEN_ENCRYPTION_KEY: ${PLAID_TOKEN_ENCRYPTION_KEY:-}
+    networks:
+      - storage
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8080}:8000"
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:?Set POSTGRES_DATABASE}
+      POSTGRES_USER: ${POSTGRES_APP_USER:?Set POSTGRES_APP_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD}
+      APP_PORT: "8000"
+      STATIC_DIR: /app/static
+      MODEL_DIR: /app/data/models
+      AUTH_MODE: ${AUTH_MODE:?Set AUTH_MODE (tailscale_header or none)}
+      TAILSCALE_ALLOWED_LOGINS: ${TAILSCALE_ALLOWED_LOGINS:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      PLAID_ENVIRONMENT: ${PLAID_ENVIRONMENT:-Sandbox}
+      PLAID_CLIENT_ID: ${PLAID_CLIENT_ID:-}
+      PLAID_SECRET: ${PLAID_SECRET:-}
+      PLAID_TOKEN_ENCRYPTION_KEY: ${PLAID_TOKEN_ENCRYPTION_KEY:-}
+    volumes:
+      - ml_models:/app/data/models
+    tmpfs:
+      - /tmp
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - listener
+      - storage
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "backend.hosts.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+networks:
+  listener:
+  storage:
+    internal: true
+
+volumes:
+  postgres_data:
+  ml_models:

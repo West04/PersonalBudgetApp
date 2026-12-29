@@ -260,3 +260,36 @@ load transaction via transaction_access.get_transaction_by_id
 
 **Architecture boundary:** Router retains HTTP parameter parsing, request validation, and status code mapping (ValueError -> 400, None -> 404). `ManualTransactionManager` coordinates split guards, reconciliation guards, merchant resolution, category resolution, rule fallback, and transaction boundary ownership. `transaction_access` contains zero cross-accessor calls and zero business guard logic.
 
+## Production database migration & role provisioning
+
+**Trigger:** One-shot `migrate` service in `compose.yaml` (`python -m backend.hosts.migrate`)
+
+**Host:** `backend/hosts/migrate.py` -> `backend/access/deployment_access.py`
+
+```text
+validate MigrateSettings from env (distinct admin vs app role, valid host/port/idents/Fernet key)
+-> create admin SQLAlchemy engine (URL.create)
+-> run create_all() + 10 idempotent PostgreSQL migrations + init_db()
+-> create/update least-privilege app role (NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS)
+-> grant CONNECT/USAGE and DML-only privileges on public tables/sequences; revoke CREATE on public; set default privileges
+-> verify app role flags and privileges via pg_roles / has_schema_privilege / has_table_privilege / has_sequence_privilege
+-> verify expected tables and migrated columns exist
+-> print sanitized revision summary (or sanitized failure message to stderr; never logs SQL, params, or secrets)
+```
+
+**Architecture boundary:** `backend/hosts/migrate.py` owns CLI/config boundary and sanitized exit reporting; all SQL, driver calls, DDL, and privilege inspection live inside `backend/access/deployment_access.py`. Production `app` never runs migrations or holds `POSTGRES_ADMIN_PASSWORD`.
+
+## Production healthcheck probe
+
+**Trigger:** Docker `healthcheck` on `app` service (`python -m backend.hosts.healthcheck`)
+
+**Host:** `backend/hosts/healthcheck.py` -> `backend/access/deployment_access.py`
+
+```text
+validate HealthcheckSettings from env (least-privilege app credentials + APP_PORT + AUTH_MODE)
+-> GET http://127.0.0.1:<APP_PORT>/api/health (ProxyHandler({}), redirects disabled) -> require 200 + {"status": "ok"}
+-> if AUTH_MODE=tailscale_header: GET http://127.0.0.1:<APP_PORT>/api/accounts/ without identity header -> require HTTP 403
+-> connect to PostgreSQL with app role and inspect SELECT 1, expected tables, and migrated columns
+-> exit 0 if all checks pass; exit 1 with sanitized stderr reason otherwise
+```
+

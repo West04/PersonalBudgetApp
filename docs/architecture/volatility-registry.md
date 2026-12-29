@@ -20,6 +20,7 @@ This registry records which sources of change currently justify architecture. Up
 | Dashboard composition | OBSERVED | composite read model used by dashboard and changes separately from core calculations | Review as application composition; keep only if sequence boundary remains justified |
 | Account summaries | OBSERVED | manual depository balance derivation differs from stored/provider balances | Manager/use-case + domain helper as currently justified |
 | Categorization rule matching | OBSERVED | same policy needed in CSV, Plaid, and ML-related flows; matching duplicated in ResourceAccess | One authoritative domain policy/activity |
+| Production deployment host & DB lifecycle | PLANNED | Coolify raw Compose deployment: Tailscale Serve loopback ingress, single-container FastAPI + static Nuxt SPA under `/api` vs `/*`, separate migrate CLI, least-privilege DB role, loopback+DB healthcheck | `backend/hosts/` + `backend/access/deployment_access.py` |
 | Alternative bank aggregators | SPECULATIVE | only Plaid exists; no confirmed roadmap requirement | No provider interface |
 | Alternative database engines | SPECULATIVE | no confirmed substitution requirement | No DB port/repository abstraction |
 | Multi-currency/FX | SPECULATIVE | no confirmed requirement | No currency architecture |

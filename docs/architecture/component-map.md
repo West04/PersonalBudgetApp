@@ -8,6 +8,17 @@ FastAPI routers own HTTP parsing, validation, error/status mapping, multipart ex
 
 Direct Router -> ResourceAccess is allowed for genuinely simple CRUD. Routers must not own multi-step application workflow, database transaction orchestration for such workflows, or external SDK workflow sequencing.
 
+### Hosts / Composition Roots (`backend/hosts/`)
+
+| Host module | Responsibility | Boundary assessment |
+|---|---|---|
+| `config.py` | Typed Pydantic startup config models (`AppSettings`, `MigrateSettings`, `HealthcheckSettings`) validating hostnames, origins, ports, secrets, Plaid credential pairs, Fernet key format, and mutually exclusive auth modes (`none` vs `tailscale_header` + `TAILSCALE_ALLOWED_LOGINS`) | justified by PLANNED production deployment volatility |
+| `production.py` | Production ASGI factory (`create_app`) mounting existing routers under `/api` (plus `/api/health`), enforcing optional `Tailscale-User-Login` allowlist (`403` on all routes except `GET`/`HEAD` `/api/health`), and serving static Nuxt SPA assets after `/api` with traversal protection and security headers | justified by PLANNED single-container Coolify deployment (prevents route collisions with `/accounts`, `/categories`, `/transactions`, `/credit-cards`, `/upload`) |
+| `migrate.py` | One-shot CLI (`python -m backend.hosts.migrate`) coordinating migrations, default seed, least-privilege role provisioning/verification (including sequence `USAGE`/`SELECT`), and readiness check with sanitized stderr | justified by PLANNED least-privilege runtime DB separation |
+| `healthcheck.py` | In-container probe (`python -m backend.hosts.healthcheck`) checking loopback HTTP `/api/health` (no proxy/redirects), auth fail-closed `403` check when `AUTH_MODE=tailscale_header`, and DB connectivity/schema readiness | justified by PLANNED container orchestration health verification |
+
+Local dev composition remains in `backend/main.py` (root-mounted routes, CORS, lifespan migrations/seeding).
+
 ## Managers
 
 | Manager | Responsibility | Boundary assessment |
@@ -55,6 +66,7 @@ Concrete access-mechanism boundaries with demonstrated independent volatility:
 - Plaid SDK access
 - raw Plaid transaction-sync HTTP access
 - local ML model artifact access together with its concrete metadata lifecycle where cohesion remains justified
+- deployment infrastructure access (`backend/access/deployment_access.py`: URL-safe DB engine creation, migration/seed execution, least-privilege role/grant DDL & verification, schema readiness checks, and loopback HTTP probe without proxy/redirects)
 
 Database Accessors may remain concrete, but their boundaries must not be justified solely by one-table-per-module symmetry. Cross-Accessor workflow calls are migration targets.
 
